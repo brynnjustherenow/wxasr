@@ -140,7 +140,10 @@ impl Stream {
         // 切开存入软缓存，下次从切点起解码
         if len > s + POST {
             let stable = ((len - POST - s) / 5).min(tail.len());
-            if let Some(c) = (1..stable).rev().find(|&c| tail[c] == 0 && tail[c - 1] == 0) {
+            if let Some(c) = (1..stable)
+                .rev()
+                .find(|&c| tail[c] == 0 && tail[c - 1] == 0)
+            {
                 self.soft.extend(tail.drain(..c));
                 self.soft_cursor = s + c * 5;
             }

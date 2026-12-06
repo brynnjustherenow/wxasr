@@ -149,8 +149,7 @@ impl Diarizer {
 pub fn assign_speakers(transcript: &mut Transcript, turns: &[SpeakerTurn]) {
     for segment in &mut transcript.segments {
         // No overlapping turn keeps the model's own label, if it had one.
-        segment.speaker =
-            speaker_for(segment.start_ms, segment.end_ms, turns).or(segment.speaker);
+        segment.speaker = speaker_for(segment.start_ms, segment.end_ms, turns).or(segment.speaker);
     }
 }
 

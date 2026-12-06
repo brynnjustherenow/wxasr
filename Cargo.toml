@@ -9,7 +9,8 @@ members = [
 exclude = ["vendor"]
 
 # transcribe.cpp 走我们的 fork(vendor/transcribe.cpp submodule,分支 wxasr/main):
-# 基于 bcb639f + Vulkan BDA 修复(Kirin/Maleoon)。版本号仍是 0.4.1,满足 gguf-asr 的 =0.4.1 锁定。
+# 上游 release tag + 两个 fork 补丁(patches/ggml/0007 shader 子集、0008 Vulkan BDA
+# 修复 Kirin/Maleoon)。版本号跟随上游(当前 0.5.2),满足 gguf-asr 的 =0.5.2 锁定。
 [patch.crates-io]
 transcribe-cpp-sys = { path = "vendor/transcribe.cpp" }
 transcribe-cpp = { path = "vendor/transcribe.cpp/bindings/rust/transcribe-cpp" }

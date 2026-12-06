@@ -564,7 +564,8 @@ impl PendingTranscript {
                         return Err("transcription timed out".into());
                     }
                     if job_deadline.is_none() {
-                        if queued_is_stuck(&self.stalled, &mut stalled_since, now, self.stall_grace) {
+                        if queued_is_stuck(&self.stalled, &mut stalled_since, now, self.stall_grace)
+                        {
                             tracing::error!("transcription engine is stuck; failing a queued job");
                             self.abandon();
                             return Err("transcription engine is stuck".into());
@@ -650,7 +651,8 @@ impl PendingTurns {
                         return Err("diarization timed out".into());
                     }
                     if job_deadline.is_none() {
-                        if queued_is_stuck(&self.stalled, &mut stalled_since, now, self.stall_grace) {
+                        if queued_is_stuck(&self.stalled, &mut stalled_since, now, self.stall_grace)
+                        {
                             tracing::error!("transcription engine is stuck; failing a queued job");
                             self.cancel.cancel();
                             return Err("transcription engine is stuck".into());

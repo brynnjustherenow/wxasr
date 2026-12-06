@@ -58,7 +58,13 @@ vendor/           transcribe.cpp fork (submodule, branch wxasr/main)
   through the device proc address, and buffer device address is disabled when
   the driver lacks it (Huawei Kirin / Maleoon GPUs crashed otherwise).
 - **Shader subset** — `-DGGML_VULKAN_SHADER_TYPES` / `-DGGML_VULKAN_MUL_MAT_ID`
-  build only the quantization types you ship (embedded SPIR-V ~44 MB → ~7 MB).
+  build only the quantization types you ship (embedded SPIR-V ~44 MB → ~9 MB).
+
+The branch is an upstream release tag (currently v0.5.2) plus two downstream
+patches, kept the way upstream itself vendors ggml:
+`patches/ggml/0007-vulkan-shader-subset.patch` and
+`patches/ggml/0008-vulkan-bda-device-proc-addr.patch` (listed in
+`ggml/UPSTREAM`; `ggml/` is the generated tree, not hand-edited).
 
 Downstream crates can depend on it directly:
 

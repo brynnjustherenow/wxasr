@@ -10,7 +10,7 @@
 - `gguf-asr/`:灵感来源于 Hex(`G:\codes\rust\hex`,只读参考)、在其架构上
   重新实现并大幅扩展的 GGUF 推理栈(原名 hex-asr,2026-11-19 更名;许可
   注意事项见红线):engine(专用线程调度、有序命令、deadline、流失败整段回退)→ local_transcriber →
-  gguf_session → transcribe-cpp(crates.io `=0.4.1` + `vulkan` feature,**无** Anomaly fork
+  gguf_session → transcribe-cpp(crates.io `=0.5.2` + `vulkan` feature,**无** Anomaly fork
   patch;fork 独有 API 一律剥除)。`session.rs` 是它对统一层契约的适配;
   `vad.rs` 是流式 Silero VAD 包装(`SileroVad`,供后端做静音 endpointing);
   `gguf_meta.rs` 只读 GGUF 头 KV(`GgufMeta`/`gguf_meta`,不加载权重,加载前
@@ -30,6 +30,12 @@
 - wxasr 与 wxasr-provider 保留 thiserror 枚举(库 crate 的公共 API);换 eyre 会破坏
   调用方按变体 match 的能力,已明确决策不做。
 - `G:\codes\rust\hex` 只读参考;从 Hex 复制/改写的代码,许可问题由用户承担。
+- vendor 分支(fork `wxasr/main`)= 上游 release tag + 两个 fork 补丁,按上游自己的约定
+  存放:`patches/ggml/0007-vulkan-shader-subset.patch`、`0008-vulkan-bda-device-proc-addr.patch`
+  (清单在 `ggml/UPSTREAM`;`ggml/` 是生成树,**勿手改**)。跟上游 = 在新 tag 上重放这两个
+  补丁(编号顺延,`git apply --check --directory=<stage>` 验证),再 bump submodule 指针和
+  `=x.y.z` 版本锁(`gguf-asr/Cargo.toml` 三处);kukac 直接按分支消费,推送后那边要同步
+  `cargo update`。
 - 重定向丢弃输出一律 `/dev/null`,禁止 `>nul`(MSYS 会创建名为 `nul` 的普通文件)。
 - workspace 已设 `resolver = "3"`(edition 2024 成员要求);profile 忽略 warning 是存量,不必处理。
 
@@ -167,3 +173,7 @@ $env:INCLUDE = "C:\VulkanSDK\1.4.363.0\Include;$env:INCLUDE"
   开始时的术语,变更在该流结束后生效(不打断流:`drive_stream`/`drive_yielding`
   延后处理);GPU 失败换 CPU 重载时术语保留(存在 `ModelSpec.vocabulary`)。
   入库 trim、去空、去含 NUL 的项(底层是 C 字符串,容不下会让每次 run 报错)。
+  注意(transcribe.cpp 0.5.2 起):parakeet 只在离线 run 里应用术语(phrase
+  boosting),原生流式的 `stream_begin` 忽略术语并打 WARN——`accepts_vocabulary()`
+  仍为 true,流式下不生效是上游行为;旧 vendor 分支那条未合并的流式 tree
+  decoder 已随升级弃用(纯上游 v0.4.1 的 parakeet 本就不读术语)。
