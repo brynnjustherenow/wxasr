@@ -200,6 +200,41 @@ $env:INCLUDE = "C:\VulkanSDK\1.4.363.0\Include;$env:INCLUDE"
   被解析成镜像源而报错。dry-run 会真下载上游 transcribe-cpp 0.6.0 的源码并编
   C++(几分钟):仓库的 `[patch.crates-io]` 只在工作区内生效、不随包发布,发布
   出去的包依赖的就是上游 crate。
+- 本机直连 crates.io 不稳定(2026-12-19 发布时一度全部超时):上传与索引更新走本地
+  代理,`--config 'http.proxy="http://127.0.0.1:7890"'`(只对该命令生效)。经代理时
+  schannel 的吊销检查会间歇性失败(`CRYPT_E_REVOCATION_OFFLINE`),再加
+  `--config http.check-revoke=false`。
+- 镜像同步新版本有延迟(实测 5–10 分钟)。`cargo publish` 准备上传时会按 registry
+  解析新清单里的**全部**依赖(含可选依赖),走的就是镜像:所以每发完一个 crate,
+  先轮询镜像索引里它的条目(如
+  `https://mirrors.sjtug.sjtu.edu.cn/crates.io-index/wx/as/wxasr-tiny`)返回 200,
+  再发下一个。
+- `--config 'paths=["G:/codes/rust/project-a/wxasr-tiny"]'` 让验证编译改用本地兄弟包
+  (只对非可选依赖生效,绕不开上一条的等待;路径必须是 `G:/…` 形式,`/g/…` 会被
+  解析成 `G:\g\…`)。不能用它绕开镜像:`--config` 里另定义一个指向官方索引的
+  source 会报 already defined by `crates-io`,`replace-with` 指向不存在的名字直接
+  报错,`[patch]` 在发布时被忽略。
+- 网络抖动造成的失败可以重试:同一版本 crates.io 只收一次,重复上传会被拒绝,不会
+  发两遍。`cargo publish` 非零退出后先查 `https://crates.io/api/v1/crates/<name>`
+  再决定是否重试(上传成功但响应丢失的情况会被它识别出来)。
+- 2026-12-19 首次发布:五个 crate 的 0.1.0(门面的验证用了 `paths` 覆盖;之后在
+  仓库外用只依赖 `wxasr = "0.1"` 的新项目从 registry 解析编译过一遍)。
+- 发布后验收:仓库外新建一个只依赖 `wxasr = "0.1"` 的项目(README 快速开始的调用
+  原样抄进去)跑 `cargo check`。本机 cargo 在没有仓库配置的目录里会用内置的
+  `bowel-mirror`(TUNA,本机 403),要显式指定镜像:
+  `--config 'source.crates-io.replace-with="e2e"' --config
+  'source.e2e.registry="sparse+https://mirrors.sjtug.sjtu.edu.cn/crates.io-index/"'`;
+  它还忽略 `CARGO_TARGET_DIR`,临时项目的产物在
+  `F:\RUST\.cargo\targets\<项目名>-<hash>\`。
+- docs.rs:`wxasr-tiny` / `wxasr-provider` / `wxasr-async` 构建成功;`gguf-asr` 与
+  门面 `wxasr` 构建失败——非 Apple 平台上它们带 `vulkan`,docs.rs 没有 Vulkan SDK
+  (上游 `transcribe-cpp-sys` 在 docs.rs 是按默认 feature 编的,不含 vulkan)。只影响
+  文档页面,不影响用户编译。**用户拍板(2026-12-19)不修**:宁可没有 docs.rs,也不为
+  它把 Vulkan 做成 feature 或改动按平台选后端的依赖表。别再试:feature 不分平台,
+  默认开启的 `vulkan` feature 会让 Apple 变成 metal + vulkan;同一个包起别名再依赖
+  一次会被 cargo 拒(multiple times with different names,按整份清单检查,不分平台);
+  依赖表的 cfg 里写 `feature = "..."` 不报错但永不成立。`backend_gguf` 的 rustdoc
+  要本地 `cargo doc -p wxasr-async --features gguf` 才有。
 - `cargo publish` 自带的验证只编 lib,**不编示例和测试**;dev-dependency 里只写
   `path`(没有 `version`)的依赖在发布的清单里被整个丢掉。两个后果:
   `wxasr-async` 的 dev-dependency `wxasr-provider` 带 `version`(示例 `live_gguf`
