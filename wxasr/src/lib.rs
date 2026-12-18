@@ -1,6 +1,8 @@
-//! Offline speech recognition for Rust, behind one interface.
+//! Offline speech recognition for Rust: GGUF models through transcribe.cpp
+//! (Whisper, Qwen3-ASR, Parakeet, … on Vulkan or Metal) and the WeChat IME
+//! `.xnet` model in pure Rust.
 //!
-//! `wxasr` is the front door to the
+//! `wxasr` is the unified export of the
 //! [wxasr](https://github.com/brynnjustherenow/wxasr) family of crates. Its
 //! root is the unified async layer: a recognition session runs on a thread of
 //! its own and streams [`AsrEvent`]s over a tokio channel —
@@ -161,8 +163,8 @@ pub use wxasr_async::{
 /// # }
 /// ```
 ///
-/// Speaker labels: load a diarization model next to the ASR one and turn it
-/// on. Finalized text then carries `segments`, each with a `speaker`.
+/// Speaker labels: load a diarization model and switch it on with
+/// `with_diarize`. Finalized text then carries `segments`, split by `speaker`.
 ///
 /// ```no_run
 /// use std::path::Path;

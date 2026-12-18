@@ -83,4 +83,4 @@ println!("{}", transcribed.text());
 
 详细 API 见 [docs/api/gguf-asr.md](../docs/api/gguf-asr.md)。
 
-MIT License
+Apache License 2.0

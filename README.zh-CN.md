@@ -6,12 +6,10 @@
 
 [English](README.md)
 
-Rust 离线语音识别:一套接口,两个引擎——GGUF 模型走
+Rust 离线语音识别:基于transcribe-cpp——该fork实现了shader裁剪和麒麟芯片上的适配
 [transcribe.cpp](https://github.com/brynnjustherenow/transcribe.cpp/tree/wxasr/main)
-(Whisper、Qwen3-ASR、Parakeet 等,Vulkan 或 Metal),微信输入法 `.xnet` 模型是纯
-Rust 实现。应用真正需要的周边能力一并带上:不支持流式的模型也能流式出字、语音
-活动检测、说话人分离、数小时音频下依然有界的上下文、带超时与回退的专用推理
-线程,以及音频采集。
+(Whisper、Qwen3-ASR、Parakeet 等,Vulkan 或 Metal),另外有rust实现的微信输入法 `.xnet` 模型cpu推理后端。
+  该项目旨在为transcribe-cpp的底层能力做工程化包装:为不支持流式的模型实现了伪流式、语音活动检测、说话人分离、数小时音频下依然有界的上下文（提供了几种策略以供选择）、带超时与回退的专用推理线程,以及简单实现的桌面\麦克风的音频采集。
 
 ## 安装
 
@@ -35,8 +33,8 @@ Apple 平台上 `gguf` 用 Xcode 的 Metal 工具链,不用 Vulkan。
 
 ## 快速开始
 
-流式识别一个模型。会话跑在自己的线程上:你在采集回调里推 16 kHz 单声道 `i16`,
-在 tokio 通道上收事件。
+构建一个gguf后端，wxasr会在后台启动专属推理线程:通过mpsc push 16 kHz 单声道 `i16`,
+推理结果同样通过channel返回。
 
 ```rust
 use std::sync::Arc;
@@ -74,7 +72,7 @@ let transcribed = engine
 println!("{}", transcribed.text());
 ```
 
-麦克风或桌面回环(`DesktopAudio` 的调用方式相同):
+麦克风或桌面音频(`DesktopAudio` 的调用方式相同):
 
 ```rust
 use std::sync::Arc;
@@ -88,8 +86,8 @@ let mut capture = Microphone::new().start(None, Arc::new(move |pcm: &[i16]| {
 capture.stop();
 ```
 
-说话人标签:在 ASR 模型旁边再加载一个 diarize 模型并打开。定稿文本会带上
-`segments`,每段一个 `speaker`。
+说话人标签:通过`with_diarize`方法加载一个 diarize 模型并打开。定稿文本会带上
+`segments`,按 `speaker`分段，详细类型参见下文。
 
 ```rust
 use std::path::Path;
@@ -126,8 +124,7 @@ let (asr, mut events) = start(model, Config::default());
 | `End` | 会话结束时的最后一段;空文本不发,最多一个 |
 
 事件序是 `(Partial* Commit)* Partial* End?`,然后通道关闭——会话结束以通道关闭
-为准,不是 `End`。完整转写 = 按序拼接所有 `Commit` 与 `End`。开着流式 diarize 时,
-已关闭但还在等说话人的段,它的文本留在 `Partial` 的开头,直到它的 `Commit` 切出。
+为准,不是 `End`。完整转写 = 按序拼接所有 `Commit` 与 `End`。启用流式 diarize 时（在支持的硬件上默认）,commit会从partial中间截断。
 
 ## 你能得到什么
 
@@ -138,7 +135,7 @@ let (asr, mut events) = start(model, Config::default());
 - **上下文轮换** —— 长会话由 `RotatePolicy` 切段(尾随静音、句末标点、硬上限),
   数小时音频下内存与延迟依然有界。
 - **VAD** —— 流式 Silero VAD 做静音判定;模型缺失或运行失败时退化为能量门。
-- **说话人分离** —— Sortformer(≤4 人)在引擎旁边的独立线程上运行;按词级时间戳
+- **说话人分离** —— Sortformer(≤4 人)在独立线程上运行;按词级时间戳
   对转写整段切分与混合段重切,说话人 id 整个会话稳定。
 - **稳健的引擎** —— 单推理线程、有序命令队列、前台/后台优先级、流式收尾超时
   回退整段、排队超时、GPU 健康检查与 CPU 回落。
@@ -148,11 +145,11 @@ let (asr, mut events) = start(model, Config::default());
 
 ## Crates
 
-`wxasr` 是门面;每个部分也都单独发布。
+`wxasr` 是统一导出;每个部分也都单独发布。
 
 | Crate | 职责 |
 |---|---|
-| `wxasr` | 门面:根就是统一异步层;`gguf`、`provider`、`tiny` 是按 feature 开启的子模块 |
+| `wxasr` | 统一重导出:root为统一异步层;`gguf`、`provider`、`tiny` 是按 feature 开启的子模块 |
 | `wxasr-async` | 统一异步层:`AsrBackend` / `AsrSession`、事件、轮换策略 |
 | `gguf-asr` | GGUF 推理栈:引擎线程、流式会话、离线整段、VAD、说话人分离 |
 | `wxasr-provider` | 音频采集:麦克风、桌面回环 |
@@ -186,7 +183,7 @@ let (asr, mut events) = start(model, Config::default());
   只编实际用到的量化类型(嵌入 SPIR-V 约 44 MB → 9 MB)。
 
 发布到 crates.io 的 crate 依赖的是上游在 crates.io 上的版本,不带分支也能构建。
-要带上分支的修复,在你自己的工作区里 patch 进来:
+如需要fork的特性,在工作区里使用 patch:
 
 ```toml
 [patch.crates-io]
@@ -197,8 +194,8 @@ transcribe-cpp-sys = { git = "https://github.com/brynnjustherenow/transcribe.cpp
 ## 致谢与许可
 
 - `gguf-asr` 的架构受 [Hex](https://github.com/anomalyco/hex) 推理栈启发,
-  独立重新实现并大幅扩展。
+  独立重新实现并进行了扩展。
 - `.xnet` 的容器格式、特征参数与流式策略参考了
   [J3n5en/voicekey](https://github.com/J3n5en/voicekey) 中 `wtlocal` 的行为;
   该项目无开源许可,未复用其任何代码。
-- 本仓库代码 MIT;transcribe.cpp 与各模型遵循各自许可。
+- 本仓库代码 Apache-2.0;transcribe.cpp 与各模型遵循各自许可。

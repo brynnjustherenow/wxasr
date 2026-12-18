@@ -6,13 +6,16 @@
 
 [简体中文](README.zh-CN.md)
 
-Offline speech recognition for Rust. One interface over two engines: GGUF
-models through [transcribe.cpp](https://github.com/brynnjustherenow/transcribe.cpp/tree/wxasr/main)
-— Whisper, Qwen3-ASR, Parakeet, … on Vulkan or Metal — and the WeChat IME
-`.xnet` model in pure Rust. What an app needs around the raw inference comes
-with it: streaming events for models that cannot stream, voice activity
-detection, speaker diarization, bounded context over hours of audio, a
-dedicated engine thread with deadlines and fallbacks, and audio capture.
+Offline speech recognition for Rust, built on transcribe.cpp — the fork adds
+shader pruning and support for Kirin chips —
+[transcribe.cpp](https://github.com/brynnjustherenow/transcribe.cpp/tree/wxasr/main)
+(Whisper, Qwen3-ASR, Parakeet, … on Vulkan or Metal), plus a pure-Rust CPU
+backend for the WeChat IME `.xnet` model.
+The project wraps transcribe.cpp's low-level capabilities for real use:
+pseudo-streaming for models that cannot stream, voice activity detection,
+speaker diarization, a context that stays bounded over hours of audio (several
+rotation policies to choose from), a dedicated inference thread with timeouts
+and fallbacks, and a simple desktop / microphone capture layer.
 
 ## Install
 
@@ -37,8 +40,9 @@ Vulkan.
 
 ## Quick start
 
-Stream a model. The session runs on a thread of its own; you push 16 kHz mono
-`i16` from the capture callback and receive events on a tokio channel.
+Build a GGUF backend and wxasr starts a dedicated inference thread in the
+background: you push 16 kHz mono `i16` through an mpsc channel, and the results
+come back through a channel as well.
 
 ```rust
 use std::sync::Arc;
@@ -76,7 +80,7 @@ let transcribed = engine
 println!("{}", transcribed.text());
 ```
 
-Microphone or desktop loopback (`DesktopAudio` is the same call):
+Microphone or desktop audio (`DesktopAudio` is the same call):
 
 ```rust
 use std::sync::Arc;
@@ -90,8 +94,9 @@ let mut capture = Microphone::new().start(None, Arc::new(move |pcm: &[i16]| {
 capture.stop();
 ```
 
-Speaker labels: load a diarization model next to the ASR one and turn it on.
-Finalized text then carries `segments`, each with a `speaker`.
+Speaker labels: load a diarization model and switch it on with `with_diarize`.
+Finalized text then carries `segments`, split by `speaker`; see below for the
+types.
 
 ```rust
 use std::path::Path;
@@ -129,9 +134,8 @@ let (asr, mut events) = start(model, Config::default());
 
 The sequence is `(Partial* Commit)* Partial* End?`, then the channel closes —
 that, not `End`, marks the end of the session. The full transcript is every
-`Commit` and `End` in order. With streaming diarization on, the text of a
-closed segment that is still waiting for its speaker stays at the front of
-`Partial` until its `Commit` is cut.
+`Commit` and `End` in order. With streaming diarization on (the default on
+supported hardware), a `Commit` is cut out of the middle of the `Partial`.
 
 ## What you get
 
@@ -147,7 +151,7 @@ closed segment that is still waiting for its speaker stays at the front of
 - **VAD** — streaming Silero VAD for silence endpointing, with an energy gate
   when the model is missing or fails.
 - **Speaker diarization** — Sortformer (up to 4 speakers) runs in its own
-  thread next to the engine; transcripts are split and re-split by speaker
+  thread; transcripts are split and re-split by speaker
   using word timestamps, and speaker ids stay stable for the whole session.
 - **A robust engine** — one inference thread, an ordered command queue,
   foreground vs. background priority, a stream-finish deadline that falls
@@ -159,11 +163,11 @@ closed segment that is still waiting for its speaker stays at the front of
 
 ## Crates
 
-`wxasr` is a facade; each part is published on its own too.
+`wxasr` is the unified export; each part is published on its own too.
 
 | Crate | Role |
 |---|---|
-| `wxasr` | the facade: its root is the unified async layer; `gguf`, `provider`, `tiny` are modules behind features |
+| `wxasr` | unified re-exports: its root is the unified async layer; `gguf`, `provider`, `tiny` are modules behind features |
 | `wxasr-async` | the unified async layer: `AsrBackend` / `AsrSession`, events, rotation policy |
 | `gguf-asr` | the GGUF stack: engine thread, streaming session, offline clips, VAD, diarization |
 | `wxasr-provider` | audio capture: microphone, desktop loopback |
@@ -197,7 +201,7 @@ that tracks upstream with fixes needed in the field:
   build only the quantization types you ship (embedded SPIR-V ~44 MB → ~9 MB).
 
 The published crates depend on upstream's crates.io release, so they build
-without the fork. To take the fork's fixes, patch it in from your own
+without the fork. If you need the fork's features, patch it into your
 workspace:
 
 ```toml
@@ -209,9 +213,9 @@ transcribe-cpp-sys = { git = "https://github.com/brynnjustherenow/transcribe.cpp
 ## Acknowledgements & license
 
 - `gguf-asr`'s architecture is inspired by [Hex](https://github.com/anomalyco/hex)'s
-  inference stack and reimplemented with substantial extensions.
+  inference stack, independently reimplemented and extended.
 - The `.xnet` container format, features and streaming strategy follow the
   behaviour of `wtlocal` in [J3n5en/voicekey](https://github.com/J3n5en/voicekey);
   no code was reused (that project has no license).
-- Code in this repository: MIT. transcribe.cpp and the models keep their own
-  licenses.
+- Code in this repository: Apache-2.0. transcribe.cpp and the models keep
+  their own licenses.

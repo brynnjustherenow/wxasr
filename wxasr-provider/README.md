@@ -52,4 +52,4 @@ cargo run --release --example desktop_txt -- <模型目录> out.txt `
 - E2E：播放 TTS → loopback 采集 → 识别 → 转写写 txt，
   播放内容在中间结果中逐字浮现；背景音与播放内容同被捕获
 
-MIT License
+Apache License 2.0

@@ -140,4 +140,4 @@ cargo test            # 集成测试需要真实模型（WXASR_MODEL）与 ../wx
 cargo test --features gguf   # 另含 backend_gguf；真模型测试由 GGUFASR_MODEL 等环境变量门控
 ```
 
-MIT License
+Apache License 2.0
