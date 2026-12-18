@@ -51,7 +51,7 @@ mod kernels;
 mod model;
 mod stream;
 pub use error::{Error, Result};
-pub use fbank::{Fbank, DIM};
+pub use fbank::{DIM, Fbank};
 pub use model::Model;
 pub use stream::Stream;
 

@@ -178,7 +178,7 @@ mod tests {
         d.extend_from_slice(b"XNET");
         d.extend_from_slice(&[0u8; 4]);
         d.extend_from_slice(&[1u8; 100]); // 头部填充，不构成合法记录表
-                                          // 105 条记录（阈值 100 以上），最后一条是量化张量
+        // 105 条记录（阈值 100 以上），最后一条是量化张量
         for i in 0..105 {
             let name = format!("layers.{i}.weight");
             let r = if i == 104 {

@@ -3,8 +3,8 @@
 
 use crate::error::{Error, Result};
 use crate::fbank::DIM;
-use crate::kernels::{dotf, qgemm, quant, QAct};
-use crate::xnet::{self, Rec, F32, I8};
+use crate::kernels::{QAct, dotf, qgemm, quant};
+use crate::xnet::{self, F32, I8, Rec};
 use memmap2::Mmap;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -97,7 +97,7 @@ impl Weights<'_> {
             )));
         }
         Ok(self.data[r.off..r.off + r.len]
-             .chunks_exact(4)
+            .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect())
     }
@@ -354,11 +354,7 @@ impl Model {
                 row.iter()
                     .enumerate()
                     .fold((0usize, f32::NEG_INFINITY), |b, (i, &v)| {
-                        if v > b.1 {
-                            (i, v)
-                        } else {
-                            b
-                        }
+                        if v > b.1 { (i, v) } else { b }
                     })
                     .0 as u32
             })

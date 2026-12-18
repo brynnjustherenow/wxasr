@@ -11,11 +11,11 @@
 
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::execute;
-use crossterm::terminal::{size, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, size};
 use std::io::{self, Write};
 use std::sync::Arc;
 use wxasr::Model;
-use wxasr_async::{start, AsrEvent, Config};
+use wxasr_async::{AsrEvent, Config, start};
 use wxasr_provider::{AudioSource, DesktopAudio};
 
 #[tokio::main]

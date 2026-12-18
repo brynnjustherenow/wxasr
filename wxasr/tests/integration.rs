@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use wxasr::{xnet, Model};
+use wxasr::{Model, xnet};
 
 fn model_dir() -> Option<PathBuf> {
     let d = std::env::var("WXASR_MODEL")

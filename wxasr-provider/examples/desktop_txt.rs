@@ -8,11 +8,11 @@
 //! `--play` 会把给定 wav 播放到系统输出（同时被 loopback 采集），
 //! 便于自测：`--play` 且未指定 `--secs` 时自动按播放时长 + 3s 结束。
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use wxasr::Model;
-use wxasr_async::{start, AsrEvent, Config};
+use wxasr_async::{AsrEvent, Config, start};
 use wxasr_provider::{AudioSource, DesktopAudio, Resampler};
 
 struct Player {

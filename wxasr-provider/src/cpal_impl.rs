@@ -7,7 +7,11 @@ use cpal::{Device, SampleFormat, Stream, StreamConfig};
 
 fn names(devices: impl Iterator<Item = Device>) -> Result<Vec<String>> {
     devices
-        .map(|d| d.description().map(|desc|desc.name().to_owned()).map_err(|e| Error::Device(e.to_string())))
+        .map(|d| {
+            d.description()
+                .map(|desc| desc.name().to_owned())
+                .map_err(|e| Error::Device(e.to_string()))
+        })
         .collect()
 }
 

@@ -5,7 +5,7 @@
 //! 取自官方 `sr_online.conf` 的 `block_spec = 100:400:100`（10ms
 //! 特征帧）：前文 100 帧 / 块 400 帧 / 后文 100 帧。
 
-use crate::fbank::{Fbank, DIM};
+use crate::fbank::{DIM, Fbank};
 use crate::model::Model;
 use std::collections::HashSet;
 use std::sync::Arc;
