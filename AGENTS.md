@@ -1,12 +1,21 @@
 # project-a Agent Guide
 
-离线 ASR 推理工作区(Windows,PowerShell):微信输入法 `.xnet` 模型的 Rust 推理、统一异步层、灵感来源于 Hex 并重新实现/大幅扩展的 GGUF 推理栈。四个 crate:
+离线 ASR 推理工作区(Windows,PowerShell):微信输入法 `.xnet` 模型的 Rust 推理、统一异步层、灵感来源于 Hex 并重新实现/大幅扩展的 GGUF 推理栈。五个 crate,全部发布到 crates.io:
 
-- `wxasr/`:`.xnet` 离线 ASR 推理库。thiserror 错误枚举(`Io/Model/Container/Audio`),公共 API 稳定。
+- `wxasr/`:**对外门面**(crates.io 上的入口),自己没有类型,只做统一导出:根 =
+  `wxasr-async` 的公开接口;子模块按 feature 分——`wxasr::gguf`(feature `gguf`,
+  默认开)、`wxasr::provider`(`provider`,默认开)、`wxasr::tiny`(`tiny`,默认关)、
+  `backend_gguf`(`gguf`)、`backend_wxasr`/`start`(`tiny`)。`async` 是关键字,统一
+  异步层直接当根导出,不设 `r#async`。feature 只控制"转不转出":`wxasr-async` 本身
+  无条件依赖 `wxasr-tiny`。
+- `wxasr-tiny/`:`.xnet` 离线 ASR 推理库(2026-12-19 由 `wxasr` 改名,给门面让名;
+  下游若按旧名依赖要跟着改)。thiserror 错误枚举(`Io/Model/Container/Audio`),公共 API 稳定。
 - `wxasr-provider/`:音频采集抽象(cpal 实现),thiserror `Error` 枚举。
 - `wxasr-async/`:统一异步 ASR 层——专用识别线程 + tokio mpsc 事件桥,自身不识别。后端实现
-  `AsrBackend`/`AsrSession`/`AsrEvents` trait;`start_with` 是通用入口,`start` 保持 wxasr 专用
-  薄包装。第一个后端是 `backend_wxasr.rs`(RMS VAD、partial 节流、上下文轮换)。
+  `AsrBackend`/`AsrSession`/`AsrEvents` trait;`start_with` 是通用入口,`start` 保持 .xnet
+  后端专用薄包装。第一个后端是 `backend_wxasr.rs`(RMS VAD、partial 节流、上下文轮换);gguf
+  后端是 `backend_gguf.rs`(feature `gguf`),其流式说话人分离的状态机在子模块
+  `backend_gguf/stream.rs`。
 - `gguf-asr/`:灵感来源于 Hex(`G:\codes\rust\hex`,只读参考)、在其架构上
   重新实现并大幅扩展的 GGUF 推理栈(原名 hex-asr,2026-11-19 更名;许可
   注意事项见红线):engine(专用线程调度、有序命令、deadline、流失败整段回退)→ local_transcriber →
@@ -17,17 +26,23 @@
   可知模型家族与是否自报流式);`diarize.rs` 是独立 Sortformer 说话人分离
   (`Diarizer` 出 speaker turns,`assign_speakers` 按时间戳归并;说话人切分
   `SpeakerSplit`:`split_transcript` 整段切 / `resplit_mixed_segments` 混合段
-  重切 / `speaker_split_for(&GgufMeta)` 头部快猜,见「测试」节)。
+  重切 / `resegment_by_speakers` 词级切行(纯文本,不碰模型)/
+  `speaker_split_for(&GgufMeta)` 头部快猜,见「测试」节;离线 `Diarizer` 即将废弃);
+  `diarize_stream.rs` 是流式 diarize(`StreamingDiarizer`:独占实例 + 自己的线程,
+  transcribe.cpp 0.6 的 `DiarizeSession::stream`,`LowLatency`)。
 
 ## 红线
 
 - `wxasr-async/src/policy.rs` 冻结:轮换行为零变化(用户拍板,默认策略已改
-  为 `Punct{10s,20s}`,断言旧默认的存量测试 `default_is_auto_15s_20s` 已删)。
+  为 `Punct{10s,20s}`,断言旧默认的存量测试 `default_is_auto_15s_20s` 已删)。冻结到
+  文档注释也不动:它的模块文档里 `wxasr::Stream`(crate 改名后失效)与
+  `crate::AsrEvent::Final`(事件 v2 起失效)两个链接是坏的,`cargo doc` 会告警;
+  要修得用户点头。
 - 事件枚举 v2(2026-11-18 拍板改名,一次性豁免"只增不破"):`AsrEvent` =
   `Partial`/`Commit`/`End`,**此后只增不破**;`AsrHandle`/`Config`/`start` 等
   其余公共接口只增不破;新代码与它们冲突时改新代码一侧。
 - 兼容方向:gguf-asr 适配 wxasr-async 契约,不是反过来。
-- wxasr 与 wxasr-provider 保留 thiserror 枚举(库 crate 的公共 API);换 eyre 会破坏
+- wxasr-tiny 与 wxasr-provider 保留 thiserror 枚举(库 crate 的公共 API);换 eyre 会破坏
   调用方按变体 match 的能力,已明确决策不做。
 - `G:\codes\rust\hex` 只读参考;从 Hex 复制/改写的代码,许可问题由用户承担。
 - vendor 分支(fork `wxasr/main`)= 上游 release tag + 两个 fork 补丁,按上游自己的约定
@@ -42,7 +57,8 @@
 ## 错误处理
 
 - `wxasr-async`、`gguf-asr`:eyre(0.6.x)。不用 color_eyre——都是库 crate,不装全局 handler。
-- `wxasr`、`wxasr-provider`:thiserror 枚举;被上层 `?` 进 `eyre::Report` 时自动携带完整错误链。
+- `wxasr-tiny`、`wxasr-provider`:thiserror 枚举;被上层 `?` 进 `eyre::Report` 时自动携带完整错误链。
+- `wxasr`(门面):没有自己的错误类型,只转出。
 
 ## 构建环境(每条 cargo 前必设)
 
@@ -80,7 +96,7 @@ $env:INCLUDE = "C:\VulkanSDK\1.4.363.0\Include;$env:INCLUDE"
   - `whisper-large-v3-turbo-Q8_0.gguf`(845MB)
   - `Qwen3-ASR-0.6B-Q8_0.gguf`(811MB)
   - `silero-vad-v6.2-F32.gguf`(1.2MB,VAD)
-- 测试 wav fixtures:`wxasr\tests\data`;wxasr-async 集成测试用仓库内的 `.xnet` 模型。
+- 测试 wav fixtures:`wxasr-tiny\tests\data`;wxasr-async 集成测试用仓库内的 `.xnet` 模型。
   `wxasr-async\tests\data`(gitignore,本地生成)放 gguf 轮换端到端的 SAPI 英语
   wav + 参考文本,缺文件则该测试 skip;重新合成:
   `powershell Add-Type -AssemblyName System.Speech;` 后用
@@ -90,12 +106,15 @@ $env:INCLUDE = "C:\VulkanSDK\1.4.363.0\Include;$env:INCLUDE"
   handy-computer/transcribe.cpp `samples/`)是真实双说话人混音,门控
   diarize 切分转写的验收测试。
 - 预期基线:wxasr-async lib / integration 全绿(无 feature 19+6;`--features gguf`
-  lib 38,含 backend_gguf 的 8 个流式轮换 + 7 个伪流式 + diarize 装配 5 个);
-  gguf-asr lib 133 全绿(131 过 + 2 ignored 属存量;含 gguf_meta 4 个、
-  diarize 26 个、术语表 4 个);
-  tests/model.rs 13 个(GGUFASR_MODEL/GGUFASR_DIARIZE_MODEL
-  各自门控);gguf_backend 集成测试 7 个(GGUFASR_MODEL 按模型名各自
-  激活,其余 skip)。Vulkan 加载大模型要几十秒,timeout 放大。
+  lib 50,其中 backend_gguf 31 个 = 流式轮换 / 伪流式 / diarize 装配 19 个 +
+  `backend_gguf/stream.rs` 的 12 个流式 diarize);
+  gguf-asr lib 148 全绿(146 过 + 2 ignored 属存量;含 gguf_meta 4 个、
+  diarize 37 个、diarize_stream 4 个、术语表 4 个);
+  tests/model.rs 15 个(GGUFASR_MODEL/GGUFASR_DIARIZE_MODEL
+  各自门控);gguf_backend 集成测试 10 个(GGUFASR_MODEL 按模型名各自
+  激活,其余 skip);门面 `cargo test -p wxasr --all-features` 4 个单元
+  测试 + 6 个 doctest(`--no-default-features` 1 + 1)。Vulkan 加载大模型
+  要几十秒,timeout 放大。
 - 说话人分离:Sortformer 出 speaker turns,库的归并契约是时间戳;qwen3-asr
   `max_timestamp_kind = NONE`(C++ `finalize_utterance` 恒单段 [0, 整段]),
   无从归并。定稿的说话人切分由 `SpeakerSplit` 控制(`Engine::transcribe_clip_turns`
@@ -111,6 +130,40 @@ $env:INCLUDE = "C:\VulkanSDK\1.4.363.0\Include;$env:INCLUDE"
   diarize,`with_speaker_split` 只存在于 HasDiarize 状态,顺序错是编译
   错误;存量组合构造器全保留。引擎未装配 diarize 模型时 turns 恒空,
   split 无害无效。
+- **流式 diarize(v1,2026-12-18 写完、19 日收尾,未提交)**:`with_diarize` 之后默认走流式。
+  `gguf_asr::StreamingDiarizer` 独占一个 diarize 实例、在自己的线程上跑,与 ASR
+  并行;diarize 水位线(`processed_ms`)落后音频 ≤1.06s,所以轮换后旧段进
+  `StreamCommit`(`wxasr-async/src/backend_gguf/stream.rs`)的队列,**文本留在
+  Partial 的前缀里**(板上不跳),水位线越过段尾才切出 `Commit`,随后板子只剩
+  新段文本;`finish` 时 flush,排最后的段是 `End`。事件序仍是
+  `(Partial* Commit)* End`,Commit 的 speaker 是终局的,没有新增事件。按引擎真值
+  分三种(`Plan::for_model`):词级时间戳(parakeet)轮换时 `transcribe_clip_timed`,
+  水位线后 `resegment_by_speakers` 纯文本切行;只有段级时间戳(whisper)轮换时
+  同样先转写,水位线后 `resplit_with_turns` 重切;无时间戳(qwen)只能等,水位线后
+  `transcribe_clip_turns(Pieces)`。流式起不来(无 GPU、模型不支持)或中途失败 →
+  退回离线 `Diarizer`(文档标"即将废弃";`with_offline_diarize()` 是显式逃生口)。
+  CPU 上该档约等于实时,`spawn` 直接拒绝。
+  **与引擎的互斥是硬约束**:native 流开着时,`Command::Finish{stream: None}`(所有
+  离线转写)和 `Command::Diarize` 都会打断它(`engine/streaming.rs` 的
+  `drive_stream`,只有 `Foreground` 会排队)。所以轮换 = 关旧流 → 入队 → settle →
+  开新流;stamp 时要回引擎的两种 plan(`Rows`/`Pieces`)只在会话自己没有 native 流
+  时走流式(parakeet + `with_speaker_split(Pieces)` 退回离线并告警一次);diarize
+  流死后 native 流会话等到下次轮换才用离线 diarize 兜底。`GgufStream` 从不在
+  自己的流开着时给引擎发 job。
+  另外两条容易踩的:diarize 的时间轴按样本数折算(逐块取整的毫秒会漂移);
+  `resegment_by_speakers` 里 turn 之间的停顿不算换人——落在停顿里的词先看与哪条
+  turn 重叠、否则归前面的说话人(parakeet 句尾带标点的 token 会一直延伸到停顿里,
+  不这样处理每句末尾会多出一行无主文本、顶层 speaker 变 None)。
+  实测(RX 6650 XT / Vulkan):`flush` 与同 preset 的离线 `run` 逐条相等;水位线
+  滞后最大 1040ms;480ms 的 chunk 首个 1.4s(GPU 预热),之后平均 32–63ms;轮换 →
+  Commit:parakeet 0.4–2.6s(含轮换时约 1s 的带时间戳转写),whisper 约 0.85s,
+  qwen 0.5–1.5s;开流式 diarize 的 parakeet 会话切点与不开时相同,Partial 只多
+  不少(切出 Commit 后板子刷新)。
+  测试里 `Events`(`tests/gguf_backend.rs`)是手写的最小 `tracing::Subscriber`,
+  用来从会话外面断言走的是流式、没有退回离线。v2(Commit 直接用 native 流的
+  快照,省掉 parakeet 轮换时的离线转写)只有计划,见
+  `docs/transcribe-cpp-0.6-upgrade-notes.md` 第十节(该文件在
+  `.git/info/exclude` 里,只在本地)。
 - **whisper "死等"已修复(2026-11-19 定案,根因是我们提取时的 bug)**:
   `speech_detector::loaded_session` 的 match scrutinee 里 `lock_model()`
   的临时守卫活到 match 结束,第二支条件 `None if lock_model().is_none()`
@@ -125,7 +178,55 @@ $env:INCLUDE = "C:\VulkanSDK\1.4.363.0\Include;$env:INCLUDE"
   tests/native_probe.rs(`GGUFASR_NATIVE_PROBE`/`GGUFASR_RAW_PROBE`/
   `GGUFASR_RAW_BISECT=threads|timestamps|doublewarm|full|caps`)。
 - `just test-model` 一律 `--test-threads=1`:多个 36s 实时会话并行会争抢同一
-  GPU 引擎,输家的流 decode 落后 → 0 partial(假失败,不是回归)。
+  GPU 引擎,输家的流 decode 落后 → 0 partial(假失败,不是回归)。配方在
+  `GGUFASR_DIARIZE_MODEL` 未设且项目自有的 Sortformer 副本在位时自动带上它
+  (说话人分离与流式 diarize 的测试才跑)。parakeet 轮换测试的事件计数有竞速,
+  以文本与 `Commit ≥ 2` 为准,不要拿它当硬基线。机制:native 流约每 1.06s 出一条
+  Partial,`Punct{10s,20s}` 切在"流的第 10s 之后第一条带句末标点的 Partial"上,
+  标点落地的相位差零点几秒,切点就差出一句(~3s)。第二刀早(~25.0s)→ 第三刀赶在
+  喂音结束(+36.6s)前 → 3 段 Commit、尾段只剩静音、合法地没有 End(27 个
+  Partial);第二刀晚(~25.2s,带 "gold." 的 Partial 要 +37.3s 才来)→ 2 段
+  Commit + 带最后三句的 End(28 个 Partial)。e5a480d(不含流式 diarize)与之后
+  的树各自两种都出过,两边的事件时间线逐条一致(±25ms 内),与 v1 无关。
+
+## 发布到 crates.io
+
+- 顺序(依赖先行):`wxasr-tiny` → `wxasr-provider` → `gguf-asr` → `wxasr-async` →
+  `wxasr`。path 依赖都带 `version`,发布时 cargo 把 `{ path, version }` 改写成纯
+  registry 依赖,所以上游必须已经在 registry 里;上游还没发时,下游的
+  `cargo package` / `publish --dry-run` 报 no matching package 属预期。
+- 本机 cargo 配置把 crates-io 替换成了镜像(`[source.crates-io] replace-with =
+  "sjtu-sparse"`),`cargo publish` 必须显式 `--registry crates-io`,否则发布目标
+  被解析成镜像源而报错。dry-run 会真下载上游 transcribe-cpp 0.6.0 的源码并编
+  C++(几分钟):仓库的 `[patch.crates-io]` 只在工作区内生效、不随包发布,发布
+  出去的包依赖的就是上游 crate。
+- `cargo publish` 自带的验证只编 lib,**不编示例和测试**;dev-dependency 里只写
+  `path`(没有 `version`)的依赖在发布的清单里被整个丢掉。两个后果:
+  `wxasr-async` 的 dev-dependency `wxasr-provider` 带 `version`(示例 `live_gguf`
+  要能在发布的包里编过);`wxasr-provider` 的 dev-dependency(`wxasr-tiny`、
+  `wxasr-async`)只写 path——它与 `wxasr-async` 互为 dev 依赖,两边都带版本号就
+  没法按顺序发布——所以依赖它们的 `desktop_txt` / `live_desktop` 不进包
+  (`include` 只带 `examples/probe.rs`)。其余四个包的 `include` 也都显式列出:
+  本地模型与测试音频(gitignore)永不进包。
+- 发布前怎么验(2026-12-19 五个包都过):
+  1. `cargo package --list` 看包内容;
+  2. 叶子包(`wxasr-tiny`、`wxasr-provider`、`gguf-asr`)真实
+     `cargo publish --dry-run --registry crates-io`;
+  3. 五个包按发布形态各自 `cargo check --all-targets` 独立编过(把 `cargo package`
+     的产物解包,或把 path 依赖改写成纯 version 后在新目录里编;会碰到下一条的
+     rustup 问题)。
+- 在主树之外跑 cargo(解包后的目录、worktree、对照实验)前先导出
+  `RUSTUP_AUTO_INSTALL=0`、`RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-msvc`、
+  `RUSTC=G:\env\rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\rustc.exe`:
+  hound(钉 1.40.0)、thiserror(钉 1.56.0)等依赖的发布包里带 `rust-toolchain.toml`,
+  编到它们时 rustup 代理读到就自动装旧工具链(2026-12-19 装出过 1.40/1.56/1.83,
+  已卸),随后报 `Unrecognized option: 'check-cfg'`。日志里出现
+  `syncing channel updates` 就是在装,立刻停手并核对
+  `G:\env\rustup\toolchains\` 仍只有原来的 4 项。
+- crates.io 上的版本不可改:一个版本号只能发一次,发错只能 yank + bump。所以发
+  之前把版本号、顺序和要发的提交(工作区干净、已推送)报给用户,拿到明确同意
+  再执行;不跳过验证(`--no-verify` 只用于本地看包内容)。登录凭据在
+  `F:\RUST\.cargo\credentials.toml`,不读、不贴进任何文档。
 
 ## 统一层契约摘要
 
@@ -140,9 +241,9 @@ $env:INCLUDE = "C:\VulkanSDK\1.4.363.0\Include;$env:INCLUDE"
   统一层不写死采样率:降混/重采样在各后端内部完成(`preprocess::InputConverter`,
   16 kHz 单声道直通)。后端专属配置走后端构造参数,不进 `Config`
   (`rotate`/`partial`/`partial_min_fresh` 两个后端都解释,`partial_min_fresh`
-  仅 wxasr;`event_capacity`/`thread_name` 属统一层)。
+  仅 `backend_wxasr`;`event_capacity`/`thread_name` 属统一层)。
 - 事件载荷 `AsrText`:`content` 唯一必填;`language`/`speaker`/`segments`/
-  `words` 按模型能力填,不支持为 `None`/空(wxasr 后端只填 `content`,
+  `words` 按模型能力填,不支持为 `None`/空(`backend_wxasr` 只填 `content`,
   gguf 后端直通富字段)。
 - 事件模型 v2:会话中 `Partial`(投机中间结果,Commit/End 后从空开始);
   `Commit` = 一段定稿(稳定前缀提交 + 切断,由轮换产生,会话继续);
@@ -152,7 +253,7 @@ $env:INCLUDE = "C:\VulkanSDK\1.4.363.0\Include;$env:INCLUDE"
   两个后端都解释 `rotate`(`Never` 时 gguf 一次会话恰一个 `End`);gguf 后端
   的轮换 = 老流 finish 排空解码滞后 + 新流从零(native 流一次性),静音信号
   Silero VAD(缺省/失败退化能量门),`punct_ms` 取 committed 新增句末标点
-  落地时刻(滞后 ≤~1s,切点 = 判定时刻,与 wxasr 的 `rotate_at_punct` 不同)。
+  落地时刻(滞后 ≤~1s,切点 = 判定时刻,与 `backend_wxasr` 的 `rotate_at_punct` 不同)。
 - gguf 伪流式(`GgufBackend::pseudo_streaming`/`with_pseudo(PseudoOptions)`):
   离线模型(whisper/qwen,无 native 流)的完整事件行为——`open` 见
   `engine.streams()` 为假且伪流式开启时走 `PseudoSession`(能真流式则自动
@@ -169,7 +270,7 @@ $env:INCLUDE = "C:\VulkanSDK\1.4.363.0\Include;$env:INCLUDE"
   进到底层每次 run/stream 的 `RunOptions::vocabulary`。**按模型能力适配、
   不分家族**:生效与否以 `Engine::accepts_vocabulary()` 为准(底层
   `Feature::Vocabulary`,加载后读一次),不支持的模型忽略并告警;术语怎么用
-  (提示词 / 重打分)由模型自己决定,wxasr 侧不写任何家族分支。已开的流保留
+  (提示词 / 重打分)由模型自己决定,wxasr-async 侧不写任何家族分支。已开的流保留
   开始时的术语,变更在该流结束后生效(不打断流:`drive_stream`/`drive_yielding`
   延后处理);GPU 失败换 CPU 重载时术语保留(存在 `ModelSpec.vocabulary`)。
   入库 trim、去空、去含 NUL 的项(底层是 C 字符串,容不下会让每次 run 报错)。

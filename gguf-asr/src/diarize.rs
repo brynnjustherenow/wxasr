@@ -9,6 +9,12 @@
 //! window's timeline (the unified-layer backend re-runs a rolling session
 //! window at every commit to keep ids stable across segments).
 //!
+//! transcribe-cpp 0.6 also streams a diarize model, and a stream keeps one
+//! id space for its whole length: [`crate::StreamingDiarizer`] wraps that,
+//! and the unified-layer backend makes it its default. The offline run here
+//! stays as the fallback (no GPU, a model that does not stream, a stream
+//! that died) and is on its way out.
+//!
 //! The library's merge contract is timestamps: turns carry millisecond
 //! spans, the ASR side carries timed rows, and [`assign_speakers`] joins
 //! them. A model without any timing (qwen3-asr answers exactly one segment
@@ -49,6 +55,11 @@ pub struct SpeakerTurn {
 
 /// The engine's diarize model: a second native model next to the ASR one,
 /// with its own compute lock, loaded and run only on the engine thread.
+///
+/// Deprecated: the offline diarizer is on its way out. A session streams a
+/// diarizer of its own instead ([`crate::StreamingDiarizer`], whose speaker
+/// ids hold for a whole session); this stays as that stream's fallback and
+/// for one-shot clips.
 pub struct Diarizer {
     session: transcribe_cpp::DiarizeSession,
     /// `speaker` is in `[1, max_speakers]`; the truth after load.
@@ -531,6 +542,193 @@ pub fn resplit_mixed_segments(
             .join(" ");
     }
     resplit
+}
+
+/// The speaker split for a stream, where the turns arrive after the words:
+/// cuts a word-timed transcript's rows where the speaker changes and stamps
+/// every resulting row with its speaker. Nothing is transcribed again — the
+/// cut falls between words the model already timed — so the call never
+/// touches the model, and a live stream keeps running meanwhile. The cuts
+/// follow [`speaker_chunks`]: a flicker shorter than [`MIN_PIECE_MS`] merges
+/// into its neighbour, and a pause between turns is not a cut (a word in it
+/// belongs to whoever spoke before it). A row whose words do not spell out
+/// its text, or a transcript without word times, keeps its rows and takes
+/// [`assign_speakers`] instead.
+pub fn resegment_by_speakers(transcript: &Transcript, turns: &[SpeakerTurn]) -> Transcript {
+    let mut out = transcript.clone();
+    if out.words.is_empty() {
+        assign_speakers(&mut out, turns);
+        return out;
+    }
+    if out.segments.is_empty() {
+        // Words but no rows: one row over them all, to split.
+        let start_ms = out
+            .words
+            .iter()
+            .map(|word| word.start_ms)
+            .min()
+            .unwrap_or_default();
+        let end_ms = out
+            .words
+            .iter()
+            .map(|word| word.end_ms)
+            .max()
+            .unwrap_or_default();
+        out.segments.push(TranscriptSegment {
+            start_ms,
+            end_ms,
+            text: out.text.clone(),
+            speaker: None,
+        });
+    }
+    let midpoint = |word: &TranscriptSegment| (word.start_ms + word.end_ms) / 2;
+    let mut rows = Vec::new();
+    let mut next_word = 0;
+    for segment in &out.segments {
+        // Both lists run in time order: the words whose midpoint falls in
+        // this row are the next run of them.
+        let first = next_word;
+        while next_word < out.words.len() && midpoint(&out.words[next_word]) < segment.end_ms {
+            next_word += 1;
+        }
+        let mut start = first;
+        while start < next_word && midpoint(&out.words[start]) < segment.start_ms {
+            start += 1;
+        }
+        split_row(segment, &out.words[start..next_word], turns, &mut rows);
+    }
+    out.segments = rows;
+    out
+}
+
+/// [`resegment_by_speakers`] for one row: kept whole with one speaker, or
+/// cut between its words where [`speaker_chunks`] says the speaker changes.
+fn split_row(
+    row: &TranscriptSegment,
+    words: &[TranscriptSegment],
+    turns: &[SpeakerTurn],
+    rows: &mut Vec<TranscriptSegment>,
+) {
+    // Turns onto the row's own timeline; only those overlapping it can cut.
+    let local: Vec<SpeakerTurn> = turns
+        .iter()
+        .filter(|turn| turn.end_ms > row.start_ms && turn.start_ms < row.end_ms)
+        .map(|turn| SpeakerTurn {
+            start_ms: turn.start_ms - row.start_ms,
+            end_ms: turn.end_ms - row.start_ms,
+            speaker: turn.speaker,
+            p: turn.p,
+        })
+        .collect();
+    let pieces = speaker_chunks(row.end_ms - row.start_ms, &local, MIN_PIECE_MS);
+    let whole = |speaker| TranscriptSegment {
+        start_ms: row.start_ms,
+        end_ms: row.end_ms,
+        text: row.text.clone(),
+        speaker,
+    };
+    if words.is_empty() || pieces.len() < 2 {
+        // One speaker's row: as `assign_speakers` would stamp it, keeping
+        // the model's own label where no turn reaches.
+        let speaker = pieces
+            .first()
+            .and_then(|piece| piece.speaker)
+            .or_else(|| speaker_for(row.start_ms, row.end_ms, turns))
+            .or(row.speaker);
+        rows.push(whole(speaker));
+        return;
+    }
+    let Some(spans) = char_spans(&row.text, words.iter().map(|word| word.text.as_str())) else {
+        // The words cannot be found in the text, so there is no clean place
+        // to cut: the row stays whole under its dominant speaker.
+        let speaker = speaker_for(row.start_ms, row.end_ms, turns).or(row.speaker);
+        rows.push(whole(speaker));
+        return;
+    };
+    let midpoint = |word: &TranscriptSegment| (word.start_ms + word.end_ms) / 2;
+    // Who says each word: the piece its midpoint falls in. A word in a gap
+    // between turns is not a change of speaker — a model's last token of a
+    // sentence often runs on through the pause after it — so it takes the
+    // speaker whose turn overlaps it most, else whoever spoke before the gap
+    // (and a word ahead of the first turn, that turn's speaker).
+    let speaker_of = |word: &TranscriptSegment| {
+        let at = midpoint(word) - row.start_ms;
+        pieces
+            .iter()
+            .find(|piece| at >= piece.start_ms && at < piece.end_ms)
+            .and_then(|piece| piece.speaker)
+            .or_else(|| speaker_for(word.start_ms, word.end_ms, turns))
+    };
+    let mut speakers: Vec<Option<u32>> = words.iter().map(speaker_of).collect();
+    let mut before = None;
+    for speaker in speakers.iter_mut() {
+        if speaker.is_none() {
+            *speaker = before;
+        } else {
+            before = *speaker;
+        }
+    }
+    if let Some(first) = speakers.iter().flatten().next().copied() {
+        for speaker in speakers.iter_mut().take_while(|speaker| speaker.is_none()) {
+            *speaker = Some(first);
+        }
+    }
+    // Runs of words one speaker says: (speaker, first word, last word).
+    let mut runs: Vec<(Option<u32>, usize, usize)> = Vec::new();
+    for (index, speaker) in speakers.into_iter().enumerate() {
+        match runs.last_mut() {
+            Some((last, _, end)) if *last == speaker => *end = index,
+            _ => runs.push((speaker, index, index)),
+        }
+    }
+    for (position, (speaker, first_word, last_word)) in runs.iter().enumerate() {
+        // A run's text runs from its first word to the next run's first,
+        // so every character of the row lands in exactly one run.
+        let start = spans[*first_word].0;
+        let end = runs
+            .get(position + 1)
+            .map_or(row.text.len(), |(_, next_word, _)| spans[*next_word].0);
+        let text = row.text[start..end].trim();
+        if text.is_empty() {
+            continue;
+        }
+        rows.push(TranscriptSegment {
+            start_ms: words[*first_word].start_ms,
+            end_ms: words[*last_word].end_ms,
+            text: text.to_owned(),
+            speaker: speaker
+                .or_else(|| speaker_for(row.start_ms, row.end_ms, turns))
+                .or(row.speaker),
+        });
+    }
+}
+
+/// Where each of `parts` starts and ends in `text`, taking the parts in
+/// order as the text's pieces with nothing but whitespace between them:
+/// word by word, or token by token for a model whose "words" are sub-words.
+/// `None` when `text` says something the parts do not spell out, so a
+/// caller cannot trust a cut placed by them.
+fn char_spans<'a>(
+    text: &str,
+    parts: impl ExactSizeIterator<Item = &'a str>,
+) -> Option<Vec<(usize, usize)>> {
+    let mut spans = Vec::with_capacity(parts.len());
+    let mut cursor = 0;
+    for part in parts {
+        let part = part.trim();
+        while let Some(blank) = text[cursor..].chars().next() {
+            if !blank.is_whitespace() {
+                break;
+            }
+            cursor += blank.len_utf8();
+        }
+        if !text[cursor..].starts_with(part) {
+            return None;
+        }
+        spans.push((cursor, cursor + part.len()));
+        cursor += part.len();
+    }
+    Some(spans)
 }
 
 /// How diarize turns reshape a transcript, beyond stamping each of the
@@ -1217,5 +1415,278 @@ mod tests {
             SpeakerSplit::MixedSegments,
             "未知家族走安全默认"
         );
+    }
+
+    // ── resegment_by_speakers:词级时间戳按换人点切行,不碰模型 ──
+
+    fn word(start_ms: i64, end_ms: i64, text: &str) -> TranscriptSegment {
+        TranscriptSegment {
+            start_ms,
+            end_ms,
+            text: text.into(),
+            speaker: None,
+        }
+    }
+
+    /// 一行覆盖整段,文本就是词按序拼接
+    fn word_timed(start_ms: i64, end_ms: i64, words: Vec<TranscriptSegment>) -> Transcript {
+        let text = words
+            .iter()
+            .map(|word| word.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        Transcript {
+            text: text.clone(),
+            language: None,
+            segments: vec![TranscriptSegment {
+                start_ms,
+                end_ms,
+                text,
+                speaker: None,
+            }],
+            words,
+        }
+    }
+
+    fn rows(transcript: &Transcript) -> Vec<(i64, i64, &str, Option<u32>)> {
+        transcript
+            .segments
+            .iter()
+            .map(|segment| {
+                (
+                    segment.start_ms,
+                    segment.end_ms,
+                    segment.text.as_str(),
+                    segment.speaker,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_word_timed_row_cuts_where_the_speaker_changes() {
+        let transcript = word_timed(
+            0,
+            1_400,
+            vec![
+                word(0, 300, "Hello"),
+                word(300, 600, "there."),
+                word(700, 800, "How"),
+                word(800, 1_100, "are"),
+                word(1_100, 1_400, "you."),
+            ],
+        );
+        let out = resegment_by_speakers(&transcript, &[turn(0, 650, 1), turn(650, 1_400, 2)]);
+        assert_eq!(out.text, "Hello there. How are you.", "整体文本不变");
+        assert_eq!(out.words, transcript.words, "词不动");
+        assert_eq!(
+            rows(&out),
+            [
+                (0, 600, "Hello there.", Some(1)),
+                (700, 1_400, "How are you.", Some(2))
+            ],
+            "在换人点两侧的词之间切开,标点留在原词上"
+        );
+    }
+
+    #[test]
+    fn a_flicker_shorter_than_a_piece_does_not_cut() {
+        let transcript = word_timed(
+            0,
+            2_500,
+            vec![
+                word(0, 500, "one"),
+                word(500, 1_000, "two"),
+                word(1_000, 1_300, "three"),
+                word(1_300, 2_000, "four"),
+                word(2_000, 2_500, "five"),
+            ],
+        );
+        let out = resegment_by_speakers(
+            &transcript,
+            &[
+                turn(0, 1_000, 1),
+                turn(1_000, 1_300, 2),
+                turn(1_300, 2_500, 1),
+            ],
+        );
+        assert_eq!(
+            rows(&out),
+            [(0, 2_500, "one two three four five", Some(1))],
+            "300ms 的翻转并回邻居,整行一个人"
+        );
+    }
+
+    #[test]
+    fn sub_word_tokens_cut_as_cleanly_as_words() {
+        let transcript = word_timed(
+            0,
+            2_000,
+            vec![
+                word(0, 500, "in"),
+                word(500, 1_000, "tern"),
+                word(1_000, 1_500, "ational"),
+                word(1_500, 2_000, "ly"),
+            ],
+        );
+        // 词间没有空格:文本是子词直接拼接
+        let mut transcript = transcript;
+        transcript.segments[0].text = "internationally".into();
+        transcript.text = "internationally".into();
+        let out = resegment_by_speakers(&transcript, &[turn(0, 1_000, 1), turn(1_000, 2_000, 2)]);
+        assert_eq!(
+            rows(&out),
+            [
+                (0, 1_000, "intern", Some(1)),
+                (1_000, 2_000, "ationally", Some(2))
+            ]
+        );
+    }
+
+    #[test]
+    fn words_that_do_not_spell_the_text_keep_the_row_whole() {
+        let transcript = word_timed(
+            0,
+            2_000,
+            vec![word(0, 1_000, "Hello"), word(1_000, 2_000, "there")],
+        );
+        let mut transcript = transcript;
+        transcript.segments[0].text = "Hi".into();
+        let out = resegment_by_speakers(&transcript, &[turn(0, 1_200, 1), turn(1_200, 2_000, 2)]);
+        assert_eq!(
+            rows(&out),
+            [(0, 2_000, "Hi", Some(1))],
+            "找不到词在文本里的位置就不切,整行归重叠最大的说话人"
+        );
+    }
+
+    #[test]
+    fn without_word_times_the_rows_only_take_speakers() {
+        let mut transcript = word_timed(0, 1_000, vec![word(0, 1_000, "Hello")]);
+        transcript.words.clear();
+        transcript.segments.push(TranscriptSegment {
+            start_ms: 1_000,
+            end_ms: 2_000,
+            text: "there".into(),
+            speaker: None,
+        });
+        transcript.text = "Hello there".into();
+        let out = resegment_by_speakers(&transcript, &[turn(0, 1_000, 1), turn(1_000, 2_000, 2)]);
+        assert_eq!(
+            rows(&out),
+            [
+                (0, 1_000, "Hello", Some(1)),
+                (1_000, 2_000, "there", Some(2))
+            ]
+        );
+    }
+
+    #[test]
+    fn words_without_a_row_get_one_to_split() {
+        let mut transcript = word_timed(
+            0,
+            2_000,
+            vec![word(0, 1_000, "one"), word(1_000, 2_000, "two")],
+        );
+        transcript.segments.clear();
+        let out = resegment_by_speakers(&transcript, &[turn(0, 1_000, 1), turn(1_000, 2_000, 2)]);
+        assert_eq!(
+            rows(&out),
+            [(0, 1_000, "one", Some(1)), (1_000, 2_000, "two", Some(2))]
+        );
+    }
+
+    #[test]
+    fn a_word_past_the_last_turn_takes_the_speaker_before_it() {
+        let transcript = word_timed(
+            0,
+            2_400,
+            vec![word(0, 1_200, "one"), word(1_200, 2_400, "two")],
+        );
+        let out = resegment_by_speakers(&transcript, &[turn(0, 1_200, 1)]);
+        assert_eq!(
+            rows(&out),
+            [(0, 2_400, "one two", Some(1))],
+            "turn 之后的停顿不是换人:停顿里的词归前面那个说话人"
+        );
+    }
+
+    /// parakeet 的样子:句尾带标点的 token 一直延伸到后面的停顿里,中点
+    /// 落在两条 turn 之间;同一个人接着说,再换另一个人。
+    #[test]
+    fn words_in_a_pause_between_turns_are_not_a_cut() {
+        let transcript = word_timed(
+            0,
+            6_000,
+            vec![
+                word(0, 1_000, "Hello"),
+                word(1_000, 3_000, "there."),
+                word(3_500, 4_000, "How"),
+                word(4_000, 4_500, "are"),
+                word(4_500, 5_500, "you."),
+            ],
+        );
+        let out = resegment_by_speakers(&transcript, &[turn(0, 2_000, 1), turn(3_400, 6_000, 2)]);
+        assert_eq!(
+            rows(&out),
+            [
+                (0, 3_000, "Hello there.", Some(1)),
+                (3_500, 5_500, "How are you.", Some(2))
+            ],
+            "只在换人处切;延伸进停顿的 \"there.\" 仍归说话人 1"
+        );
+    }
+
+    #[test]
+    fn a_word_wholly_in_a_pause_joins_who_spoke_before_it() {
+        let transcript = word_timed(
+            0,
+            6_000,
+            vec![
+                word(0, 1_000, "Hello"),
+                word(2_400, 2_900, "hmm"),
+                word(3_500, 4_000, "How"),
+            ],
+        );
+        let out = resegment_by_speakers(&transcript, &[turn(0, 2_000, 1), turn(3_400, 6_000, 2)]);
+        assert_eq!(
+            rows(&out),
+            [
+                (0, 2_900, "Hello hmm", Some(1)),
+                (3_500, 4_000, "How", Some(2))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_word_ahead_of_the_first_turn_takes_its_speaker() {
+        let transcript = word_timed(
+            0,
+            2_000,
+            vec![word(0, 900, "Hey"), word(1_100, 1_500, "there")],
+        );
+        let out = resegment_by_speakers(&transcript, &[turn(1_000, 2_000, 1)]);
+        assert_eq!(
+            rows(&out),
+            [(0, 1_500, "Hey there", Some(1))],
+            "turn 开始之前(diarize 的反应延迟)的词归这个说话人"
+        );
+    }
+
+    #[test]
+    fn char_spans_follow_the_parts_or_give_up() {
+        let parts = ["a", "b"];
+        assert_eq!(
+            char_spans("a b", parts.iter().copied()),
+            Some(vec![(0, 1), (2, 3)])
+        );
+        assert_eq!(
+            char_spans(" ab", parts.iter().copied()),
+            Some(vec![(1, 2), (2, 3)])
+        );
+        assert_eq!(char_spans("a c", parts.iter().copied()), None);
+        assert_eq!(char_spans("ba", parts.iter().copied()), None);
+        let none: Vec<&str> = Vec::new();
+        assert_eq!(char_spans("anything", none.iter().copied()), Some(vec![]));
     }
 }

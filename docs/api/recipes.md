@@ -74,20 +74,28 @@ job 排队执行,GPU 上 partial 节奏会互相拉长,属预期。
   回调里 tee 给 `hound::WavWriter`(1ch/16k/i16,与 provider 输出一致)。
 - 事件泵:tokio mpsc `Receiver::recv()` 是运行时无关 future,任意
   执行器可轮询(不强制 tokio runtime)。
+- 开 diarize(`with_diarize`)时两路各起一个独占的流式 diarize 实例和线程
+  (各约 133MB),diarize 这边互不排队;只有 ASR 的转写 job 在引擎上排队。
+  GPU 是共享的,两路同时开 diarize 对 partial 节奏的影响要实测。
 
 ## 配方三:离线整段转写
 
 ```rust
 let engine = gguf_asr::Engine::load(&ModelSpec::new("model.gguf"), Device::Auto)?;
-let transcript = engine.transcribe_clip(read_wav_f32())?.wait()?;
-println!("{}", transcript.text);
+// wait() 的错误是 String,转成 eyre::Report
+let transcribed = engine
+    .transcribe_clip(read_wav_f32())?
+    .wait()
+    .map_err(eyre::Report::msg)?;
+println!("{}", transcribed.text());
 ```
 
 `foreground` / `finish_with` 是带 `offline` 闭包的底层入口
 (`pub type Offline = Box<dyn FnOnce(&mut Model, Vec<f32>) -> Result<Transcript, String> + Send>`,
 注入整段转写方式);一般用 `transcribe_clip` / `finish`。
 
-wxasr 侧:`wxasr::Model::load(dir)?.transcribe_wav("a.wav")`。
+`.xnet` 侧:`wxasr_tiny::Model::load(dir)?.transcribe_wav("a.wav")`
+(门面里是 `wxasr::tiny`)。
 
 ## 模型目录与约定
 

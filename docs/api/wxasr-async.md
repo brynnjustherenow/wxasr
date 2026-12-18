@@ -94,7 +94,9 @@ pub struct AsrWord { pub start_ms: i64, pub end_ms: i64, pub text: String }
 ```
 
 时间戳是**会话绝对时刻**;`Partial` 不带 speaker。完整事件序与语义见
-[README](README.md#统一层事件模型)。
+[README](README.md#统一层事件模型)。gguf 后端开流式 diarize 时,`Partial.content`
+可能以**未定稿旧段的文本**开头(diarize 水位线落后音频约 1s,旧段在板上等到它的
+speaker 终局),`Commit` 切出后板子只剩新段文本;事件序不变。
 
 ## 自己写后端的契约(一般用不到)
 

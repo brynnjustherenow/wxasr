@@ -2,18 +2,24 @@
 name = "wxasr-async"
 version = "0.1.0"
 edition = "2024"
-description = "流式 ASR 统一异步层：专用识别线程 + tokio mpsc 事件桥；wxasr 为首个后端（上下文轮换定稿、中间结果节流）"
+description = "流式 ASR 统一异步层：专用识别线程 + tokio mpsc 事件桥；wxasr-tiny 为首个后端（上下文轮换定稿、中间结果节流）"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/brynnjustherenow/wxasr"
+keywords = ["asr", "speech-recognition", "stt", "streaming"]
+categories = ["multimedia::audio", "concurrency"]
+# 打包清单:本地的模型、测试音频(gitignore)永不进包
+include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE*"]
 
 [dependencies]
-wxasr = { path = "../wxasr" }
+wxasr-tiny = { path = "../wxasr-tiny", version = "0.1" }
 tokio = { version = "1.54.2", features = ["sync", "time", "rt", "macros"] }
 uuid = { version = "1.29.3", features = ["v7"] }
 eyre = "0.6.14"
 rubato = "5.1.1"
 # backend_gguf 的 VAD 降级告警;仅 gguf feature 使用
 tracing = { version = "0.1.45", optional = true }
-gguf-asr = { path = "../gguf-asr", optional = true }
+gguf-asr = { path = "../gguf-asr", version = "0.1", optional = true }
 
 [features]
 # gguf-asr 后端(transcribe-cpp GGUF 推理栈):默认不开,启用需要
@@ -24,6 +30,5 @@ gguf = ["dep:gguf-asr", "dep:tracing"]
 hound = "3"
 crossterm = "0.29"
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time", "signal"] }
-wxasr-provider = { path = "../wxasr-provider" }
-
-
+# 带版本号:发布时 cargo 只保留 version,示例 live_gguf 才能在发布的包里单独编过
+wxasr-provider = { path = "../wxasr-provider", version = "0.1" }

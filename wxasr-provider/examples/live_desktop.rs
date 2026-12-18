@@ -14,9 +14,9 @@ use crossterm::execute;
 use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, size};
 use std::io::{self, Write};
 use std::sync::Arc;
-use wxasr::Model;
 use wxasr_async::{AsrEvent, Config, start};
 use wxasr_provider::{AudioSource, DesktopAudio};
+use wxasr_tiny::Model;
 
 #[tokio::main]
 async fn main() {

@@ -15,7 +15,7 @@
 //! for the GPU path and once with `GGUFASR_DEVICE=cpu` for the CPU path.
 
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gguf_asr::{Device, Engine, ModelSpec, SessionEvent, SessionEvents, StreamingSession};
 
@@ -277,7 +277,7 @@ fn transcribes_a_speech_wav_end_to_end() {
     let wav = std::env::var("GGUFASR_WAV").unwrap_or_else(|_| {
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../wxasr/tests/data/tts_short_1.wav"
+            "/../wxasr-tiny/tests/data/tts_short_1.wav"
         )
         .to_string()
     });
@@ -319,7 +319,7 @@ fn a_vocabulary_leaves_a_transcript_standing() {
     let wav = std::env::var("GGUFASR_WAV").unwrap_or_else(|_| {
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../wxasr/tests/data/tts_short_1.wav"
+            "/../wxasr-tiny/tests/data/tts_short_1.wav"
         )
         .to_string()
     });
@@ -420,7 +420,7 @@ fn diarizes_a_speech_wav_and_merges_into_the_transcript() {
     let wav = std::env::var("GGUFASR_WAV").unwrap_or_else(|_| {
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../wxasr/tests/data/tts_short_1.wav"
+            "/../wxasr-tiny/tests/data/tts_short_1.wav"
         )
         .to_string()
     });
@@ -630,7 +630,7 @@ fn transcribe_clip_diarized_degrades_without_a_diarize_model() {
     let wav = std::env::var("GGUFASR_WAV").unwrap_or_else(|_| {
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../wxasr/tests/data/tts_short_1.wav"
+            "/../wxasr-tiny/tests/data/tts_short_1.wav"
         )
         .to_string()
     });
@@ -654,5 +654,317 @@ fn transcribe_clip_diarized_degrades_without_a_diarize_model() {
             .all(|segment| segment.speaker.is_none()),
         "no diarize model means no speaker on any segment: {:?}",
         transcript.segments
+    );
+}
+
+/// One diarize turn as a comparison reads it: `[start, end)` in ms and its
+/// speaker.
+type Turn = (i64, i64, u32);
+
+fn turns_of(segments: &[transcribe_cpp::SpeakerSegment]) -> Vec<Turn> {
+    segments
+        .iter()
+        .filter(|segment| segment.speaker_id > 0)
+        .map(|segment| (segment.t0_ms, segment.t1_ms, segment.speaker_id as u32))
+        .collect()
+}
+
+/// Waits for the diarize stream to publish the update of the feed just sent
+/// (it publishes once per feed) and answers with it; `Err` once the stream
+/// failed instead.
+fn next_update(
+    diarizer: &gguf_asr::StreamingDiarizer,
+    seen: &Arc<Vec<gguf_asr::SpeakerTurn>>,
+) -> Result<Arc<Vec<gguf_asr::SpeakerTurn>>, String> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let turns = diarizer.turns();
+        if !Arc::ptr_eq(&turns, seen) {
+            return Ok(turns);
+        }
+        if diarizer.state() == gguf_asr::StreamState::Failed {
+            return Err(diarizer.failure().unwrap_or_default());
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the diarize stream published nothing for two minutes"
+        );
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// Streaming diarization on the upstream two-speaker mix, gated on
+/// `GGUFASR_DIARIZE_MODEL`; its last part also needs `GGUFASR_MODEL` to be a
+/// word-timed model.
+///
+/// The stream takes the mix in 200 ms blocks and every block is waited for,
+/// so a block's wait is its own compute: the blocks that advance the water
+/// mark each time one 480 ms chunk of the real-time preset. Measured: the
+/// water mark's lag behind the fed audio (upstream: at most 1.06 s), what a
+/// chunk costs (less than its 480 ms of audio, or the stream cannot keep up
+/// with live audio), and — the Vulkan check of a promise upstream verified on
+/// CPU and Metal only — that the flush equals one offline run with the same
+/// preset. A word-timed model's timed transcript of the mix is then cut by
+/// the flushed turns between speakers, as the gguf backend's streaming
+/// commits cut it.
+#[test]
+fn a_diarize_stream_keeps_up_and_flushes_to_the_offline_run() {
+    let Some(diarize) = diarize_path() else {
+        return;
+    };
+    let wav = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/sortformer-2spk-mix.wav"
+    );
+    if !std::path::Path::new(wav).is_file() {
+        eprintln!("skipping: {wav} does not exist");
+        return;
+    }
+    let device = device_choice();
+    if device == Device::Cpu {
+        eprintln!("skipping: the real-time preset cannot keep up on a CPU");
+        return;
+    }
+    let samples = wav_samples(wav);
+    let clip_ms = samples.len() as i64 / 16;
+
+    let diarizer = gguf_asr::StreamingDiarizer::spawn(&diarize, device)
+        .unwrap_or_else(|error| panic!("could not start a diarize stream on {diarize}: {error:#}"));
+    let mut seen = diarizer.turns();
+    let (mut fed_samples, mut processed_ms, mut max_lag_ms) = (0_usize, 0_i64, 0_i64);
+    // How long each block that advanced the water mark waited — one chunk's
+    // compute — and how far the water mark trailed the fed audio after it.
+    let mut chunks: Vec<(u128, i64)> = Vec::new();
+    let (mut load_ms, mut quiet_ms, mut first) = (0_u128, 0_u128, true);
+    for block in samples.chunks(3_200) {
+        let started = Instant::now();
+        diarizer.feed(block);
+        fed_samples += block.len();
+        match next_update(&diarizer, &seen) {
+            Ok(turns) => seen = turns,
+            Err(failure) if failure.contains("GPU") => {
+                eprintln!("skipping: no GPU here for the diarize stream ({failure})");
+                return;
+            }
+            Err(failure) => panic!("the diarize stream failed: {failure}"),
+        }
+        let waited = started.elapsed().as_millis();
+        let lag_ms = fed_samples as i64 / 16 - diarizer.processed_ms();
+        if first {
+            // The first block also waited for the model to load.
+            load_ms = waited;
+            first = false;
+        } else if diarizer.processed_ms() > processed_ms {
+            chunks.push((waited, lag_ms));
+        } else {
+            quiet_ms = quiet_ms.max(waited);
+        }
+        processed_ms = diarizer.processed_ms();
+        max_lag_ms = max_lag_ms.max(lag_ms);
+    }
+    let started = Instant::now();
+    let flushed = diarizer.flush().expect("the diarize stream flushes");
+    let flush_ms = started.elapsed().as_millis();
+    assert_eq!(diarizer.state(), gguf_asr::StreamState::Flushed);
+    assert_eq!(
+        diarizer.processed_ms(),
+        clip_ms,
+        "the flush covers everything fed"
+    );
+    assert!(
+        !chunks.is_empty(),
+        "the clip is long enough to diarize chunks"
+    );
+    // The first chunk also warms the GPU up; the rest are the steady state.
+    let (&(first_chunk_ms, _), steady) = chunks.split_first().expect("at least one chunk");
+    let steady_ms: Vec<u128> = steady.iter().map(|(waited, _)| *waited).collect();
+    let steady_mean_ms = steady_ms.iter().sum::<u128>() / steady_ms.len().max(1) as u128;
+    let steady_max_ms = steady_ms.iter().max().copied().unwrap_or_default();
+    println!(
+        "diarize stream ({device:?}): {clip_ms} ms in {} blocks, load {load_ms} ms; {} chunks of \
+         480 ms audio: first {first_chunk_ms} ms (warm-up), then mean {steady_mean_ms} ms, max \
+         {steady_max_ms} ms; other blocks max {quiet_ms} ms; water mark lag max {max_lag_ms} ms; \
+         flush {flush_ms} ms",
+        samples.len().div_ceil(3_200),
+        chunks.len(),
+    );
+    assert!(
+        max_lag_ms <= 1_100,
+        "the water mark trails the fed audio by at most 1.06 s, not {max_lag_ms} ms"
+    );
+    assert!(
+        steady_mean_ms < 480,
+        "in steady state a 480 ms chunk must take less than its own audio on average, not \
+         {steady_mean_ms} ms"
+    );
+
+    let streamed: Vec<Turn> = flushed
+        .iter()
+        .map(|turn| (turn.start_ms, turn.end_ms, turn.speaker))
+        .collect();
+    if diarize.to_ascii_lowercase().contains("sortformer") {
+        // One offline run with the preset the stream began with, on a model
+        // of its own: upstream promises it equals the flush.
+        let model = transcribe_cpp::Model::load_with(
+            std::path::Path::new(&diarize),
+            &transcribe_cpp::ModelOptions {
+                backend: transcribe_cpp::Backend::Auto,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|error| panic!("could not load {diarize}: {error:?}"));
+        let device_type = model.device().map(|device| device.device_type);
+        println!("offline run with the same preset on {device_type:?}");
+        let mut session = model
+            .diarize_session()
+            .expect("the model opens a diarize session");
+        let options = transcribe_cpp::DiarizeOptions {
+            family: Some(transcribe_cpp::DiarizeExtension::Sortformer(
+                transcribe_cpp::SortformerDiarizeOptions {
+                    preset: Some(transcribe_cpp::SortformerPreset::LowLatency),
+                },
+            )),
+        };
+        let run = session
+            .run(&samples, &options)
+            .expect("the offline run finishes");
+        assert_eq!(
+            streamed,
+            turns_of(&run),
+            "the flush equals one offline run with the same preset"
+        );
+    }
+    // The engine's offline preset next to it, for the record.
+    let mut offline = gguf_asr::Diarizer::load(std::path::Path::new(&diarize), device)
+        .expect("the diarize model loads");
+    let batch: Vec<Turn> = offline
+        .run(&samples)
+        .expect("the offline run finishes")
+        .iter()
+        .map(|turn| (turn.start_ms, turn.end_ms, turn.speaker))
+        .collect();
+    println!("flush, low latency:     {streamed:?}");
+    println!("run, very high latency: {batch:?}");
+    let speakers: std::collections::BTreeSet<u32> =
+        streamed.iter().map(|(_, _, speaker)| *speaker).collect();
+    assert!(
+        speakers.len() >= 2,
+        "the mix separates into two speakers: {streamed:?}"
+    );
+
+    let Some(engine) = shared_engine() else {
+        return;
+    };
+    if engine.timestamps() != gguf_asr::TimestampLevel::Word {
+        println!(
+            "{} gives no word timings; the cut between speakers is not exercised",
+            model_path().unwrap_or_default()
+        );
+        return;
+    }
+    let timed = engine
+        .transcribe_clip_timed(samples.clone())
+        .expect("the engine takes the clip")
+        .wait()
+        .expect("the timed transcription finishes")
+        .transcript;
+    let cut = gguf_asr::resegment_by_speakers(&timed, &flushed);
+    let row = |row: &gguf_asr::TranscriptSegment| (row.start_ms, row.end_ms, row.speaker);
+    println!(
+        "timed: {} rows {:?}, {} words; the first: {:?}",
+        timed.segments.len(),
+        timed.segments.iter().map(row).collect::<Vec<_>>(),
+        timed.words.len(),
+        timed
+            .words
+            .iter()
+            .take(8)
+            .map(|word| (word.start_ms, word.end_ms, word.text.as_str()))
+            .collect::<Vec<_>>()
+    );
+    println!(
+        "cut: {} rows {:?}",
+        cut.segments.len(),
+        cut.segments.iter().map(row).collect::<Vec<_>>()
+    );
+    assert_eq!(cut.text, timed.text, "cutting rows leaves the text");
+    let speakers: std::collections::BTreeSet<u32> = cut
+        .segments
+        .iter()
+        .filter_map(|segment| segment.speaker)
+        .collect();
+    assert!(
+        speakers.len() >= 2,
+        "the stream's turns cut the word-timed transcript between speakers"
+    );
+}
+
+/// Two sessions stream two instances of the diarize model at once: a model
+/// hosts one live stream, so every session loads one of its own. Gated like
+/// the test above. Both take the mix, block by interleaved block, and must
+/// each answer with the same turns, neither in the other's way.
+#[test]
+fn two_diarize_streams_run_side_by_side() {
+    let Some(diarize) = diarize_path() else {
+        return;
+    };
+    let wav = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/sortformer-2spk-mix.wav"
+    );
+    if !std::path::Path::new(wav).is_file() {
+        eprintln!("skipping: {wav} does not exist");
+        return;
+    }
+    let device = device_choice();
+    if device == Device::Cpu {
+        eprintln!("skipping: the real-time preset cannot keep up on a CPU");
+        return;
+    }
+    let samples = wav_samples(wav);
+    let clip_ms = samples.len() as i64 / 16;
+    let start = || gguf_asr::StreamingDiarizer::spawn(&diarize, device);
+    let (first, second) = match (start(), start()) {
+        (Ok(first), Ok(second)) => (first, second),
+        (Err(error), _) | (_, Err(error)) if format!("{error:#}").contains("GPU") => {
+            eprintln!("skipping: no GPU here for the diarize stream ({error:#})");
+            return;
+        }
+        (Err(error), _) | (_, Err(error)) => {
+            panic!("could not start two diarize streams: {error:#}")
+        }
+    };
+    let (mut seen_first, mut seen_second) = (first.turns(), second.turns());
+    for block in samples.chunks(3_200) {
+        first.feed(block);
+        second.feed(block);
+        match (
+            next_update(&first, &seen_first),
+            next_update(&second, &seen_second),
+        ) {
+            (Ok(seen), Ok(other)) => {
+                seen_first = seen;
+                seen_second = other;
+            }
+            (Err(failure), _) | (_, Err(failure)) => {
+                panic!("a diarize stream failed beside another: {failure}")
+            }
+        }
+    }
+    let flushed_first = first.flush().expect("the first stream flushes");
+    let flushed_second = second.flush().expect("the second stream flushes");
+    assert_eq!(first.processed_ms(), clip_ms);
+    assert_eq!(second.processed_ms(), clip_ms);
+    let turns = |turns: &[gguf_asr::SpeakerTurn]| {
+        turns
+            .iter()
+            .map(|turn| (turn.start_ms, turn.end_ms, turn.speaker))
+            .collect::<Vec<Turn>>()
+    };
+    let (first, second) = (turns(&flushed_first), turns(&flushed_second));
+    assert!(!first.is_empty(), "the mix diarizes");
+    assert_eq!(
+        first, second,
+        "two streams of the same audio answer the same, neither in the other's way"
     );
 }

@@ -1,4 +1,5 @@
-//! wxasr 后端:统一层的第一个 [`AsrBackend`](crate::AsrBackend) 实现。
+//! wxasr 后端(`backend_wxasr`,底层是 `wxasr-tiny` crate):统一层的第一个
+//! [`AsrBackend`](crate::AsrBackend) 实现。
 //!
 //! 会话语义全部在本模块的 [`WxasrStream`] 里(自旧版专用 worker 原样
 //! 搬来,逐行等价):内置轻量 VAD 提供静音信号,
@@ -7,7 +8,7 @@
 //!
 //! # 上下文轮换
 //!
-//! [`wxasr::Stream`] 的内部状态(特征帧缓冲约 16KB/s、已定稿 token)
+//! [`wxasr_tiny::Stream`] 的内部状态(特征帧缓冲约 16KB/s、已定稿 token)
 //! 随会话时长线性增长,长会话会持续挤压内存并拖慢中间结果。会话按
 //! [`RotatePolicy`](crate::policy::RotatePolicy) 在合适的时机定稿当前流、发出
 //! [`Commit`](crate::AsrEvent::Commit) 并接续(新流携带切点前 1s 左文与切点后
@@ -35,9 +36,9 @@ use std::time::{Duration, Instant};
 use crate::policy::{RotateCtx, RotatePolicy};
 use crate::preprocess::InputConverter;
 use crate::{AsrBackend, AsrEvent, AsrEvents, AsrSession, AsrText, AudioIn, Config};
-use wxasr::{Model, Stream};
+use wxasr_tiny::{Model, Stream};
 
-/// wxasr 后端:每次 [`open`](AsrBackend::open) 从共享的 `Arc<Model>`
+/// `backend_wxasr`:每次 [`open`](AsrBackend::open) 从共享的 `Arc<Model>`
 /// 创建一个流式会话。权重与内部计算线程池全局复用,每会话仅各自的
 /// 流式状态(特征/VAD)
 pub struct WxasrBackend {
@@ -52,7 +53,7 @@ impl WxasrBackend {
 
 impl AsrBackend for WxasrBackend {
     fn open(&self, cfg: &Config, audio: AudioIn) -> eyre::Result<Box<dyn AsrSession>> {
-        // wxasr 只吃 16 kHz 单声道:调用方声明的格式在这里转换。
+        // .xnet 模型只吃 16 kHz 单声道:调用方声明的格式在这里转换。
         // 16 kHz 单声道直通,与历史行为逐字节一致。
         let convert = InputConverter::new(audio)
             .map_err(|reason| eyre::eyre!("wxasr 不支持该音频格式: {reason}"))?;
@@ -72,7 +73,7 @@ impl AsrBackend for WxasrBackend {
     }
 }
 
-/// wxasr 流式会话:拥有 [`wxasr::Stream`] 与全部会话语义(VAD、中间
+/// `backend_wxasr` 的流式会话:拥有 [`wxasr_tiny::Stream`] 与全部会话语义(VAD、中间
 /// 结果节流、上下文轮换),由统一 worker 在专用识别线程里驱动
 pub struct WxasrStream {
     /// [`rotate`](Stream::rotate)/[`finish`](Stream::finish) 按值消耗

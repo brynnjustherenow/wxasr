@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(2);
     }
     let t0 = Instant::now();
-    let model = wxasr::Model::load(&args[0])?;
+    let model = wxasr_tiny::Model::load(&args[0])?;
     println!("模型加载 {:.0}ms", t0.elapsed().as_secs_f64() * 1e3);
     for f in &args[1..] {
         let t0 = Instant::now();

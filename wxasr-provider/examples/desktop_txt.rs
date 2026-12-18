@@ -11,9 +11,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use wxasr::Model;
 use wxasr_async::{AsrEvent, Config, start};
 use wxasr_provider::{AudioSource, DesktopAudio, Resampler};
+use wxasr_tiny::Model;
 
 struct Player {
     _stream: cpal::Stream,

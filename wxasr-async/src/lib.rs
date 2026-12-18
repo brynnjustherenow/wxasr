@@ -6,7 +6,7 @@
 //! ([`AsrSession`]),会话语义(中间结果节流、上下文轮换、定稿兜底)
 //! 全部由后端自持,不进 async 执行器。
 //!
-//! wxasr 是第一个后端([`backend_wxasr::WxasrBackend`]):VAD、partial
+//! `wxasr-tiny`(微信输入法 `.xnet` 模型)是第一个后端([`backend_wxasr::WxasrBackend`]):VAD、partial
 //! 节流与 [`policy`] 轮换都住在那里,经 [`start`] 开箱即用;gguf-asr
 //! 后端([`backend_gguf::GgufBackend`],`gguf` feature)实现同一契约,自带
 //! 轮换(native 流一次性,轮换 = 老流 finish + 新流)与 Silero VAD
@@ -18,7 +18,7 @@
 //! 事件序:`(Partial* Commit)* Partial* End?` → 通道关闭。
 //!
 //! - [`AsrEvent::Partial`][]:当前段的中间结果(tentative 可回改,
-//!   显示用)。wxasr 后端已按计算成本自动节流(新增 ≥
+//!   显示用)。`backend_wxasr`已按计算成本自动节流(新增 ≥
 //!   `partial_min_fresh` 帧,且距上次 ≥ 3× 上次计算耗时,慢机自动降频)
 //! - [`AsrEvent::Commit`][]:一段已定稿——稳定前缀提交 + 切断,由上下文
 //!   轮换产生,会话继续(空文本不发)。之后的 `Partial` 从空开始
@@ -27,7 +27,7 @@
 //!   **通道关闭**(`recv` 返回 `None`)为准,`End` 不是关闭事件
 //!
 //! 事件载荷是 [`AsrText`]:除 `content` 外的字段按模型能力填充,
-//! 不支持为 `None`/空(wxasr 后端只填 `content`)。
+//! 不支持为 `None`/空(`backend_wxasr`只填 `content`)。
 //!
 //! # 音频格式
 //!
@@ -41,7 +41,7 @@
 //! # 入门
 //!
 //! ```no_run
-//! # async fn demo(model: std::sync::Arc<wxasr::Model>, mic_pcm: &[i16]) {
+//! # async fn demo(model: std::sync::Arc<wxasr_tiny::Model>, mic_pcm: &[i16]) {
 //! use wxasr_async::{start, AsrEvent};
 //!
 //! let (handle, mut rx) = start(model, Default::default());
@@ -63,7 +63,7 @@
 
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use wxasr::Model;
+use wxasr_tiny::Model;
 #[cfg(feature = "gguf")]
 pub mod backend_gguf;
 pub mod backend_wxasr;
@@ -93,7 +93,7 @@ pub struct AsrSegment {
 /// [`AsrEvent::End`] 共用。
 ///
 /// 除 `content` 外的字段按模型能力填充:模型(或后端)不支持时为
-/// `None`/空——wxasr 后端只填 `content`。`Partial` 通常也只有
+/// `None`/空——`backend_wxasr`只填 `content`。`Partial` 通常也只有
 /// `content`(中间结果是文本增量);语言/时间戳在 `Commit`/`End` 到齐
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AsrText {
@@ -148,7 +148,7 @@ pub struct AudioIn {
 }
 
 impl AudioIn {
-    /// 16 kHz 单声道,历史默认(wxasr 原生格式,直通)
+    /// 16 kHz 单声道,历史默认(`.xnet` 模型的原生格式,直通)
     pub const MONO_16K: AudioIn = AudioIn {
         sample_rate: 16_000,
         channels: 1,
@@ -186,17 +186,17 @@ pub trait AsrBackend: Send + Sync {
 /// 运行配置。
 ///
 /// 字段分两层:`rotate`/`partial`/`partial_min_fresh` 是会话语义,由
-/// wxasr 后端解释(其他后端按自身语义处理或忽略);`event_capacity`/
+/// `backend_wxasr`解释(其他后端按自身语义处理或忽略);`event_capacity`/
 /// `thread_name` 属统一层,与后端无关。后端自身的专属配置放后端的
 /// 构造参数,不进 `Config`
 #[derive(Debug, Clone)]
 pub struct Config {
     /// 上下文轮换策略,决定何时定稿当前流并重建以约束资源增长
-    /// (wxasr 后端解释)
+    /// (`backend_wxasr`解释)
     pub rotate: RotatePolicy,
-    /// 是否产生 [`AsrEvent::Partial`] (wxasr 后端解释)
+    /// 是否产生 [`AsrEvent::Partial`] (`backend_wxasr`解释)
     pub partial: bool,
-    /// 中间结果的最小新增帧数(10ms/帧;wxasr 后端解释)
+    /// 中间结果的最小新增帧数(10ms/帧;`backend_wxasr`解释)
     pub partial_min_fresh: usize,
     /// 事件通道容量(统一层:消费方卡死时识别线程最多积压这么多事件)
     pub event_capacity: usize,
@@ -244,7 +244,7 @@ impl AsrHandle {
     }
 }
 
-/// 用 wxasr 后端启动识别(等价于
+/// 用 `backend_wxasr`启动识别(等价于
 /// `start_with(Box::new(WxasrBackend::new(model)), cfg, AudioIn::MONO_16K)`)。
 /// 返回(喂入端,事件流)。
 ///

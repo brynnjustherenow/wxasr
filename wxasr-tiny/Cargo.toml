@@ -1,0 +1,21 @@
+[package]
+name = "wxasr-tiny"
+version = "0.1.0"
+edition = "2024"
+description = "微信输入法离线 ASR（.xnet 模型）纯 Rust 推理库；wxasr 的 tiny 后端"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/brynnjustherenow/wxasr"
+keywords = ["asr", "speech-recognition", "stt", "wechat"]
+categories = ["multimedia::audio"]
+# 打包清单:本地的模型、测试音频(gitignore)永不进包
+include = ["src/**", "examples/**", "scripts/**", "Cargo.toml", "README.md", "LICENSE*"]
+
+[dependencies]
+memmap2 = "0.9"
+rayon = "1"
+thiserror = "2"
+hound = "3"
+
+[dev-dependencies]
+memmap2 = "0.9"

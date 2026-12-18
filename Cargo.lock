@@ -1649,10 +1649,12 @@ dependencies = [
 name = "wxasr"
 version = "0.1.0"
 dependencies = [
- "hound",
- "memmap2",
- "rayon",
- "thiserror 2.0.21",
+ "eyre",
+ "gguf-asr",
+ "tokio",
+ "wxasr-async",
+ "wxasr-provider",
+ "wxasr-tiny",
 ]
 
 [[package]]
@@ -1667,8 +1669,8 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
- "wxasr",
  "wxasr-provider",
+ "wxasr-tiny",
 ]
 
 [[package]]
@@ -1680,8 +1682,18 @@ dependencies = [
  "hound",
  "thiserror 2.0.21",
  "tokio",
- "wxasr",
  "wxasr-async",
+ "wxasr-tiny",
+]
+
+[[package]]
+name = "wxasr-tiny"
+version = "0.1.0"
+dependencies = [
+ "hound",
+ "memmap2",
+ "rayon",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

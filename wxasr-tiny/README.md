@@ -1,7 +1,11 @@
-# wxasr
+# wxasr-tiny
 
 微信输入法离线语音识别模型（`.xnet`）的纯 Rust 推理库。无深度学习框架依赖，
 int8 动态量化 GEMM 自带 AVX2 内核，Windows/Linux/macOS/Android 均可编译。
+
+这是 [wxasr](../README.md) 的 `tiny` 后端。要异步事件流（`Partial` / `Commit` /
+`End`）与上下文轮换，用门面 crate 的 `wxasr::start`（`features = ["tiny"]`）；
+本 crate 只管模型本身。
 
 ## 能力
 
@@ -32,7 +36,7 @@ model/
 ## 用法
 
 ```rust
-let model = wxasr::Model::load("model")?;      // Arc<Model>，加载 ~5ms
+let model = wxasr_tiny::Model::load("model")?; // Arc<Model>，加载 ~5ms
 let text = model.transcribe_wav("a.wav")?;      // 一次性转写
 
 let mut s = model.stream();                     // 流式

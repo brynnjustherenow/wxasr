@@ -49,6 +49,7 @@
 
 pub mod audio;
 pub mod diarize;
+pub mod diarize_stream;
 pub mod engine;
 pub mod gguf_meta;
 pub mod gguf_session;
@@ -63,9 +64,10 @@ pub mod vad;
 
 pub use audio::{Resampler, SAMPLE_RATE};
 pub use diarize::{
-    Diarizer, SpeakerChunk, SpeakerSplit, SpeakerTurn, assign_speakers, resplit_mixed_segments,
-    speaker_chunks, speaker_split_for, split_transcript,
+    Diarizer, SpeakerChunk, SpeakerSplit, SpeakerTurn, assign_speakers, resegment_by_speakers,
+    resplit_mixed_segments, speaker_chunks, speaker_split_for, split_transcript,
 };
+pub use diarize_stream::{StreamState, StreamingDiarizer};
 pub use engine::{
     Engine, LiveStream, Offline, Partial, PendingTranscript, PendingTurns, Source, Transcribed,
     YieldingStream,

@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 mod streaming;
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -25,8 +26,9 @@ use eyre::{Result, eyre};
 use transcribe_cpp::CancelToken;
 
 use crate::diarize::{Diarizer, SpeakerSplit, SpeakerTurn};
+use crate::diarize_stream::StreamingDiarizer;
 use crate::local_transcriber::{Device, LocalTranscriber, ModelSpec};
-use crate::transcript::Transcript;
+use crate::transcript::{TimestampLevel, Transcript};
 use streaming::*;
 
 /// The model the engine owns: the one local GGUF model.
@@ -437,6 +439,12 @@ pub struct Engine {
     /// what [`SpeakerSplit::Auto`] resolves to. Set once at start, from the
     /// model's capability, never mutated after.
     split: SpeakerSplit,
+    /// The finest timings the loaded model gives: what a speaker split can
+    /// cut by. Set once at start, never mutated after.
+    timestamps: TimestampLevel,
+    /// The diarize model loaded next to the ASR one and the device it was
+    /// loaded for: what a session needs to stream an instance of it.
+    diarize_model: Option<(PathBuf, Device)>,
     /// Whether the loaded model takes custom terms
     /// ([`Self::set_vocabulary`]). Set once at start, from the model's
     /// capability, never mutated after.
@@ -679,7 +687,8 @@ impl Engine {
     /// [`Self::load`] with an optional standalone diarize model loaded next
     /// to the ASR one. A diarize model that fails to load only warns: the
     /// engine transcribes without speaker attribution ([`Self::diarizes`]
-    /// reports which way it went), never failing the ASR load.
+    /// and [`Self::diarize_model`] report which way it went), never failing
+    /// the ASR load.
     pub fn load_with_diarize(
         spec: &ModelSpec,
         device: Device,
@@ -687,20 +696,29 @@ impl Engine {
     ) -> Result<Self> {
         let model = Model::load(spec, device)?;
         // A failed diarize load degrades to no diarization, never fails the engine.
+        let mut diarize_model = None;
         let diarizer = match diarize {
-            Some(path) => Diarizer::load(path, device)
-                .map(Some)
-                .unwrap_or_else(|error| {
+            Some(path) => match Diarizer::load(path, device) {
+                Ok(diarizer) => {
+                    // The path and the device stay with the engine, so a session can
+                    // stream an instance of the model of its own.
+                    diarize_model = Some((path.to_path_buf(), device));
+                    Some(diarizer)
+                }
+                Err(error) => {
                     tracing::warn!(
                         error = format!("{error:#}"),
                         path = path.display().to_string(),
                         "could not load the diarize model; transcribing without speaker attribution"
                     );
                     None
-                }),
+                }
+            },
             None => None,
         };
-        Self::start_with(model, diarizer)
+        let mut engine = Self::start_with(model, diarizer)?;
+        engine.diarize_model = diarize_model;
+        Ok(engine)
     }
 
     /// The engine's command sender, cloned under its lock.
@@ -746,6 +764,7 @@ impl Engine {
         } else {
             SpeakerSplit::MixedSegments
         };
+        let timestamps = crate::gguf_session::timestamp_level(model.finest_timestamps());
         let (commands, receiver) = mpsc::channel();
         let requests = Arc::new(AtomicU64::new(0));
         let running = Running::default();
@@ -771,6 +790,8 @@ impl Engine {
             streams,
             diarizes,
             split,
+            timestamps,
+            diarize_model: None,
             accepts_vocabulary,
             live_text: true,
             dictating,
@@ -793,6 +814,8 @@ impl Engine {
             streams: Arc::new(AtomicBool::new(true)),
             diarizes: Arc::new(AtomicBool::new(false)),
             split: SpeakerSplit::MixedSegments,
+            timestamps: TimestampLevel::Word,
+            diarize_model: None,
             accepts_vocabulary: true,
             live_text: true,
             dictating: Arc::default(),
@@ -1004,6 +1027,21 @@ impl Engine {
         self.finish(None, clip)
     }
 
+    /// [`Self::transcribe_clip`] with the model's finest timings and no
+    /// speaker attribution: the rows a speaker split joins turns onto, or
+    /// cuts later, without transcribing again. Padded as a clip is.
+    pub fn transcribe_clip_timed(&self, clip: Vec<f32>) -> Result<PendingTranscript> {
+        self.finish_with(
+            None,
+            clip,
+            Box::new(|model, clip| {
+                model
+                    .transcribe_timed(clip)
+                    .map_err(|error| format!("{error:#}"))
+            }),
+        )
+    }
+
     /// Whether a diarize model is loaded, so speaker turns can be run at all.
     pub fn diarizes(&self) -> bool {
         self.diarizes.load(Ordering::Acquire)
@@ -1021,6 +1059,10 @@ impl Engine {
     /// every command already sent. The turns are relative to the clip's
     /// start, and ids are only self-consistent within this one run. Fails at
     /// once when no diarize model is loaded (see [`Self::diarizes`]).
+    ///
+    /// Deprecated: the offline diarize run is on its way out. A session
+    /// streams a diarizer of its own instead ([`Self::streaming_diarizer`]);
+    /// this stays as that stream's fallback and for one-shot clips.
     pub fn diarize(&self, pcm: &[f32]) -> Result<PendingTurns> {
         if !self.diarizes() {
             return Err(eyre!("no diarize model is loaded"));
@@ -1029,6 +1071,31 @@ impl Engine {
             return Err(eyre!("transcription engine has no worker thread"));
         }
         self.diarize_job(pcm)
+    }
+
+    /// The diarize model loaded next to the ASR one and the device it loads
+    /// on; `None` when the engine has none.
+    pub fn diarize_model(&self) -> Option<(&Path, Device)> {
+        self.diarize_model
+            .as_ref()
+            .map(|(path, device)| (path.as_path(), *device))
+    }
+
+    /// A streaming diarizer for a session of its own: a second instance of
+    /// the engine's diarize model, loaded and streamed on a thread of its
+    /// own, computing next to this engine's. `None` when the engine has no
+    /// diarize model; `Err` when that model cannot stream here (no GPU, no
+    /// streaming support, a missing file), in which case the session falls
+    /// back to the offline [`Self::diarize`].
+    pub fn streaming_diarizer(&self) -> Option<Result<StreamingDiarizer>> {
+        let (path, device) = self.diarize_model.as_ref()?;
+        Some(StreamingDiarizer::spawn(path.clone(), *device))
+    }
+
+    /// The finest timings the loaded model gives: what a speaker split can
+    /// cut by.
+    pub fn timestamps(&self) -> TimestampLevel {
+        self.timestamps
     }
 
     /// [`Self::diarize`] without the worker check, so tests drive the command
@@ -1128,6 +1195,32 @@ impl Engine {
         )
     }
 
+    /// The second half of [`Self::transcribe_clip_turns`] for a transcript
+    /// that is already timed: stamps `turns` onto it and re-transcribes the
+    /// pieces of the rows that straddle a speaker change. `turns` must be on
+    /// `pcm`'s timeline. A stream that split its segment this way timed the
+    /// transcript before the turns were final; this finishes the job once
+    /// they are, on the engine thread, with the model's own rows kept.
+    pub fn resplit_with_turns(
+        &self,
+        pcm: Vec<f32>,
+        transcript: Transcript,
+        turns: Vec<SpeakerTurn>,
+    ) -> Result<PendingTranscript> {
+        self.finish_with(
+            None,
+            pcm,
+            Box::new(move |model, clip| {
+                let mut transcript = transcript;
+                crate::diarize::assign_speakers(&mut transcript, &turns);
+                crate::diarize::resplit_mixed_segments(&clip, &mut transcript, &turns, |piece| {
+                    model.transcribe_timed(piece.to_vec())
+                });
+                Ok(transcript)
+            }),
+        )
+    }
+
     /// One-shot offline transcription with speaker attribution: diarizes the
     /// whole clip once, then transcribes it with those turns. A single
     /// whole-clip run keeps speaker ids self-consistent across the entire
@@ -1135,6 +1228,9 @@ impl Engine {
     /// [`Self::transcribe_clip`] when no diarize model is loaded or the run
     /// yields no turns. Blocking — the diarize half waits on the engine
     /// thread, so call this from a worker thread.
+    ///
+    /// Deprecated with [`Self::diarize`]: the offline diarize run is on its
+    /// way out.
     pub fn transcribe_clip_diarized(&self, pcm: Vec<f32>) -> Result<Transcript> {
         if !self.diarizes() {
             return self.plain_transcript(pcm);

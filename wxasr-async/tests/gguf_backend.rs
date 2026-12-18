@@ -6,13 +6,23 @@
 //! ```
 #![cfg(feature = "gguf")]
 
-use std::sync::{Arc, OnceLock};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use wxasr_async::backend_gguf::{DiarizeOptions, GgufBackend, HasDiarize, PseudoOptions};
 use wxasr_async::{AsrEvent, AsrText, AudioIn, Config, start_with};
 
 fn model_path() -> Option<String> {
     std::env::var("GGUFASR_MODEL")
+        .ok()
+        .filter(|path| !path.is_empty())
+}
+
+/// 独立 diarize 模型(`GGUFASR_DIARIZE_MODEL`);设了则共享引擎带上它,
+/// 流式 diarize 的测试才跑,未设则那些测试 skip。
+fn diarize_path() -> Option<String> {
+    std::env::var("GGUFASR_DIARIZE_MODEL")
         .ok()
         .filter(|path| !path.is_empty())
 }
@@ -29,7 +39,7 @@ fn device() -> gguf_asr::Device {
 fn wav_16k_mono() -> Vec<i16> {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../wxasr/tests/data/tts_short_1.wav"
+        "/../wxasr-tiny/tests/data/tts_short_1.wav"
     );
     let mut reader = hound::WavReader::open(path).expect("打开测试 wav");
     let spec = reader.spec();
@@ -56,15 +66,27 @@ fn up_to_44k1_stereo(pcm: &[i16]) -> Vec<i16> {
         .collect()
 }
 
-/// 引擎只加载一次(模型常驻),所有会话共享。
+/// 引擎只加载一次(模型常驻),所有会话共享。`GGUFASR_DIARIZE_MODEL`
+/// 设了则同一次加载带上 diarize 模型(与 `tests/model.rs` 同一做法);
+/// 没设时加载路径与从前一字不差。
 fn engine(path: &str) -> Arc<gguf_asr::Engine> {
     static ENGINE: OnceLock<Option<Arc<gguf_asr::Engine>>> = OnceLock::new();
     ENGINE
         .get_or_init(|| {
-            Some(Arc::new(
-                gguf_asr::Engine::load(&spec_for(path), device())
-                    .unwrap_or_else(|error| panic!("加载 {path} 失败: {error:#}")),
-            ))
+            let diarize = diarize_path();
+            let started = Instant::now();
+            let engine = gguf_asr::Engine::load_with_diarize(
+                &spec_for(path),
+                device(),
+                diarize.as_deref().map(std::path::Path::new),
+            )
+            .unwrap_or_else(|error| panic!("加载 {path} 失败: {error:#}"));
+            println!(
+                "loaded {path} in {} ms; diarize model {diarize:?} loaded={}",
+                started.elapsed().as_millis(),
+                engine.diarizes()
+            );
+            Some(Arc::new(engine))
         })
         .clone()
         .expect("GGUFASR_MODEL 已设置,引擎应加载成功")
@@ -347,15 +369,24 @@ fn gguf_rotation_commits_segments_and_ends_once() {
     );
 }
 
-/// 实时节奏跑一次会话,返回 (partial 数, Commit 文本们, End 数, End 文本)。
-/// 伪流式的整段转写阻塞识别线程时,统一层 std 通道排队不丢音(与轮换
-/// 测试同一机制),喂入线程只管按 20ms/块实时推。
-fn run_realtime<B: wxasr_async::AsrBackend + 'static>(
+/// 一次会话的一条事件,带上它到达的时刻:相对会话起点,以及绝对时刻
+/// (与后端日志的时间戳同一面墙钟,用来量"轮换 → Commit"的延迟)。
+struct Timed {
+    at: Duration,
+    time: Instant,
+    event: AsrEvent,
+}
+
+/// 实时节奏跑一次会话,返回全部事件及其时刻。伪流式的整段转写阻塞
+/// 识别线程时,统一层 std 通道排队不丢音(与轮换测试同一机制),喂入
+/// 线程只管按 20ms/块实时推。
+fn run_realtime_events<B: wxasr_async::AsrBackend + 'static>(
     backend: B,
     cfg: Config,
     pcm: Vec<i16>,
-) -> (usize, Vec<String>, usize, String) {
+) -> Vec<Timed> {
     let (handle, mut rx) = start_with(Box::new(backend), cfg, AudioIn::MONO_16K);
+    let started = Instant::now();
     let feeder = std::thread::spawn(move || {
         for chunk in pcm.chunks(320) {
             // 20ms/块
@@ -364,8 +395,26 @@ fn run_realtime<B: wxasr_async::AsrBackend + 'static>(
         }
         handle.finish();
     });
-    let (mut partials, mut commits, mut ends, mut end) = (0, Vec::new(), 0, String::new());
+    let mut events = Vec::new();
     while let Some(event) = rx.blocking_recv() {
+        events.push(Timed {
+            at: started.elapsed(),
+            time: Instant::now(),
+            event,
+        });
+    }
+    feeder.join().unwrap();
+    events
+}
+
+/// 实时节奏跑一次会话,返回 (partial 数, Commit 文本们, End 数, End 文本)。
+fn run_realtime<B: wxasr_async::AsrBackend + 'static>(
+    backend: B,
+    cfg: Config,
+    pcm: Vec<i16>,
+) -> (usize, Vec<String>, usize, String) {
+    let (mut partials, mut commits, mut ends, mut end) = (0, Vec::new(), 0, String::new());
+    for Timed { event, .. } in run_realtime_events(backend, cfg, pcm) {
         match event {
             AsrEvent::Partial(_) => partials += 1,
             AsrEvent::Commit(t) => commits.push(t.content),
@@ -375,7 +424,6 @@ fn run_realtime<B: wxasr_async::AsrBackend + 'static>(
             }
         }
     }
-    feeder.join().unwrap();
     (partials, commits, ends, end)
 }
 
@@ -459,7 +507,7 @@ fn pseudo_streaming_qwen_emits_full_events() {
     }
     let wav = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../wxasr/tests/data/tts_short_1.wav"
+        "/../wxasr-tiny/tests/data/tts_short_1.wav"
     );
     let sentence = std::fs::read_to_string(std::path::Path::new(wav).with_extension("txt"))
         .expect("tts_short_1.txt 是已知参考文本");
@@ -555,4 +603,506 @@ fn pseudo_streaming_with_a_streaming_model_upgrades() {
         "拼接 CER {:.1}% 超阈值\n  结果: {full}\n  参考: {reference}",
         error * 100.0
     );
+}
+
+// ── 流式 diarize(`with_diarize` 之后的默认)─────────────────────────
+
+/// Rust 侧 `tracing` 事件的落点:从会话外面断言它确实走了流式 diarize
+/// (diarize 模型在会话自己的线程上加载了),而且中途没有退回离线。手写的
+/// 最小 `Subscriber`,只收事件的 message 字段和它出现的时刻。
+#[derive(Clone, Default)]
+struct Events(Arc<Mutex<Vec<(Instant, String)>>>);
+
+impl Events {
+    /// 进程内装一次(全局默认只能装一个),返回共享缓冲。
+    fn global() -> Self {
+        static EVENTS: OnceLock<Events> = OnceLock::new();
+        EVENTS
+            .get_or_init(|| {
+                let events = Events::default();
+                let _ = tracing::subscriber::set_global_default(events.clone());
+                events
+            })
+            .clone()
+    }
+
+    /// 此后记下的事件从哪里开始。
+    fn mark(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+
+    fn since(&self, mark: usize) -> Vec<(Instant, String)> {
+        self.0.lock().unwrap()[mark..].to_vec()
+    }
+}
+
+impl tracing::Subscriber for Events {
+    /// 只要事件,不要 span。
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event()
+    }
+
+    // `enabled` 已经拒了 span,下面几个只是 trait 要求的空实现。
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Message(Vec<String>);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0.push(format!("{value:?}"));
+                }
+            }
+        }
+        let mut message = Message(Vec::new());
+        event.record(&mut message);
+        self.0
+            .lock()
+            .unwrap()
+            .push((Instant::now(), message.0.join(" ")));
+    }
+}
+
+/// `mark` 之后那段时间里的日志必须说明:diarize 模型为流式加载过(每个
+/// 流式会话一次),并且没有任何退回离线的告警。
+fn assert_streamed(events: &Events, mark: usize) {
+    let log = events.since(mark);
+    let messages = |needle: &str| {
+        log.iter()
+            .filter(|(_, message)| message.contains(needle))
+            .map(|(_, message)| message.clone())
+            .collect::<Vec<_>>()
+    };
+    let loaded = messages("loaded a diarize model for streaming");
+    assert!(
+        !loaded.is_empty(),
+        "the session streamed its diarizer; log: {log:#?}"
+    );
+    let fallback: Vec<String> = log
+        .iter()
+        .filter(|(_, message)| {
+            message.contains("offline diarize") || message.contains("without speaker attribution")
+        })
+        .map(|(_, message)| message.clone())
+        .collect();
+    assert!(
+        fallback.is_empty(),
+        "the session never fell back to the offline diarize: {fallback:#?}"
+    );
+}
+
+/// 归一化词集(小写字母数字;空白与标点是词界)。词间没有空格的文字
+/// (中日韩)按字算词,否则 "吧，今天天气。" 整句是一个"词",与分段后的
+/// 定稿 "吧。 今天天气。" 比不出重叠。
+fn norm_words(text: &str) -> BTreeSet<String> {
+    fn is_cjk(c: char) -> bool {
+        matches!(
+            c as u32,
+            0x3040..=0x30FF        // 假名
+                | 0x3400..=0x4DBF   // 扩展 A
+                | 0x4E00..=0x9FFF   // 基本区
+                | 0xAC00..=0xD7AF   // 谚文
+                | 0xF900..=0xFAFF   // 兼容表意
+                | 0x20000..=0x3FFFF // 扩展 B 起
+        )
+    }
+    let mut words = BTreeSet::new();
+    let mut word = String::new();
+    let flush = |word: &mut String, words: &mut BTreeSet<String>| {
+        if !word.is_empty() {
+            words.insert(std::mem::take(word));
+        }
+    };
+    for c in text.chars().flat_map(char::to_lowercase) {
+        if is_cjk(c) {
+            flush(&mut word, &mut words);
+            words.insert(c.to_string());
+        } else if c.is_alphanumeric() {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut words);
+        }
+    }
+    flush(&mut word, &mut words);
+    words
+}
+
+/// 板上这条 Partial 是否带着那段定稿文本:投机文本与定稿文本可以在个别
+/// 词上不同(实测流里的 "Two hats" 定稿成 "Two heads"),所以比的是定稿文本
+/// 的词有多大比例出现在板面上,而不是逐字前缀。
+fn carries(partial: &str, committed: &str) -> bool {
+    let (partial, committed) = (norm_words(partial), norm_words(committed));
+    !committed.is_empty()
+        && committed
+            .iter()
+            .filter(|word| partial.contains(*word))
+            .count()
+            * 5
+            >= committed.len() * 3
+}
+
+/// 一条 Partial 的板面文本;其它事件为 `None`。
+fn partial_text(event: &AsrEvent) -> Option<&str> {
+    match event {
+        AsrEvent::Partial(text) => Some(text.content.as_str()),
+        _ => None,
+    }
+}
+
+/// 流式 diarize 会话的事件契约,逐条核对并打印:每段 Commit 带 speaker
+/// (单一人声的音频 → 至多同一人;`one_speaker_throughout` 再要求每一行
+/// 都是这个 speaker、顶层 `speaker` 非空,End 也一样),End 是最后一段、
+/// 可能只剩静音,diarize 在那里没有人时不要求;Commit 之前板上还留着旧段
+/// 文本,之后板子只剩新段(`distinct_successor`:下一段与上一段开头不同,
+/// 才谈得上从文本上分辨);时间戳在会话时间轴上依次排开;拼接 CER 达标。
+/// 返回每段 Commit 相对轮换时刻(`rotations`)的延迟(毫秒)。
+fn check_streaming_diarize(
+    events: &[Timed],
+    reference: &str,
+    min_commits: usize,
+    min_partials: usize,
+    distinct_successor: bool,
+    one_speaker_throughout: bool,
+    rotations: &[Instant],
+) -> Vec<i64> {
+    let kinds: String = events
+        .iter()
+        .map(|Timed { event, .. }| match event {
+            AsrEvent::Partial(_) => 'P',
+            AsrEvent::Commit(_) => 'C',
+            AsrEvent::End(_) => 'E',
+        })
+        .collect();
+    println!("events: {kinds}");
+    // End ≤1(空文本不发),且只可能在最后
+    assert!(
+        kinds.matches('E').count() <= 1,
+        "一次会话最多一个 End: {kinds}"
+    );
+    assert!(
+        kinds.ends_with('E') || !kinds.contains('E'),
+        "End 只在最后: {kinds}"
+    );
+
+    let mut waits = Vec::new();
+    let mut full = String::new();
+    let mut spans = Vec::new();
+    for (index, Timed { at, time, event }) in events.iter().enumerate() {
+        let text = match event {
+            AsrEvent::Partial(_) => continue,
+            AsrEvent::Commit(text) | AsrEvent::End(text) => text,
+        };
+        full.push_str(&text.content);
+        let speakers: BTreeSet<u32> = text
+            .segments
+            .iter()
+            .filter_map(|segment| segment.speaker)
+            .collect();
+        assert!(
+            speakers.len() <= 1,
+            "单一人声的音频,一段定稿至多一个 speaker: {text:?}"
+        );
+        // Commit 是轮换切出的段,这段音频里始终有人。End 是会话的最后一段,
+        // 尾段可能只剩静音:qwen 会在静音上编一个 "啊。"(伪流式基线的 End
+        // 也是它),diarize 在那里没有人,所以它没有 speaker。
+        if !matches!(event, AsrEvent::End(_)) || one_speaker_throughout {
+            assert!(!speakers.is_empty(), "定稿段带 speaker: {text:?}");
+        }
+        if one_speaker_throughout {
+            assert_eq!(
+                text.speaker,
+                speakers.first().copied(),
+                "单一人声的音频,每一行都是这个 speaker(顶层 speaker 非空): {text:?}"
+            );
+        }
+        let start_ms = text
+            .segments
+            .iter()
+            .map(|segment| segment.start_ms)
+            .min()
+            .unwrap_or_default();
+        let end_ms = text
+            .segments
+            .iter()
+            .map(|segment| segment.end_ms)
+            .max()
+            .unwrap_or_default();
+        spans.push((start_ms, end_ms));
+        let kind = match event {
+            AsrEvent::Commit(_) => "✅",
+            _ => "🏁",
+        };
+        println!(
+            "  {kind} +{:>5}ms [{start_ms:>5}–{end_ms:>5}] spk {:?} {}",
+            at.as_millis(),
+            text.speaker,
+            text.content
+        );
+        if text.segments.len() > 1 {
+            for segment in &text.segments {
+                println!(
+                    "        [{:>5}–{:>5}] spk {:?} {}",
+                    segment.start_ms, segment.end_ms, segment.speaker, segment.text
+                );
+            }
+        }
+        if !matches!(event, AsrEvent::Commit(_)) {
+            continue;
+        }
+        // 轮换时刻 = 后端把这一段入队那一刻的日志,与事件同一面墙钟
+        let waited = rotations
+            .iter()
+            .rev()
+            .find(|rotation| **rotation <= *time)
+            .map(|rotation| (*time - *rotation).as_millis() as i64);
+        waits.extend(waited);
+        println!("    rotation → commit: {waited:?} ms");
+        // 板上留着旧段文本:Commit 之前最近一条 Partial 带着它
+        if let Some(before) = events[..index]
+            .iter()
+            .rev()
+            .find_map(|Timed { event, .. }| partial_text(event))
+        {
+            assert!(
+                carries(before, &text.content),
+                "Commit 之前的板子上还留着这一段:{before:?} vs {text:?}"
+            );
+        }
+        // 之后板子只剩新段
+        if distinct_successor
+            && let Some(after) = events[index + 1..]
+                .iter()
+                .find_map(|Timed { event, .. }| partial_text(event))
+        {
+            assert!(
+                !carries(after, &text.content),
+                "Commit 之后板子只剩新段:{after:?} vs {text:?}"
+            );
+        }
+    }
+    for pair in spans.windows(2) {
+        assert!(
+            pair[0].1 <= pair[1].0 + 1_500,
+            "定稿段在会话时间轴上依次排开:{spans:?}"
+        );
+    }
+    assert!(
+        kinds.matches('P').count() >= min_partials,
+        "实时节奏应有中间结果:{kinds}"
+    );
+    assert!(
+        waits.len() >= min_commits,
+        "至少 {min_commits} 段 Commit,各自跟在一次轮换之后:{kinds}"
+    );
+    let error = cer(&norm_chars(reference), &norm_chars(&full));
+    assert!(
+        error < 0.2,
+        "拼接 CER {:.1}% 超阈值\n  结果: {full}\n  参考: {reference}",
+        error * 100.0
+    );
+    waits
+}
+
+/// `mark` 之后日志里的轮换时刻(后端把关掉的段交给流式 diarize 时打的
+/// debug 日志),与事件的时间戳同一面墙钟。
+fn rotations(log: &Events, mark: usize) -> Vec<Instant> {
+    log.since(mark)
+        .iter()
+        .filter(|(_, message)| message.contains("a rotation queued its segment"))
+        .map(|(time, _)| *time)
+        .collect()
+}
+
+/// 流式 diarize 的默认路径 + native 流轮换(parakeet):diarize 与 ASR 并行
+/// (各自的实例、各自的线程),轮换后旧段文本留在 Partial 前缀里,水位线
+/// 越过段尾(≤1.06s)才切出带 speaker 的 Commit,随后板子只剩新段;
+/// Commit 在轮换后约 1–2s 内到达,而不是等到下次轮换或会话结束。parakeet
+/// 有词级时间戳:轮换时带时间戳转写一次,水位线后纯文本按词切行。
+#[test]
+fn streaming_diarize_commits_final_speakers_after_each_rotation() {
+    let Some(path) = model_path() else {
+        return;
+    };
+    if !path.to_ascii_lowercase().contains("parakeet") {
+        return;
+    }
+    if diarize_path().is_none() {
+        eprintln!("[skip] 流式 diarize 需要 GGUFASR_DIARIZE_MODEL");
+        return;
+    }
+    if std::env::var("GGUFASR_DEVICE").as_deref() == Ok("cpu") {
+        eprintln!("[skip] 流式 diarize 需要 GPU(LowLatency 档在 CPU 上跑不动实时)");
+        return;
+    }
+    let Some(wav) = sapi_wav() else {
+        eprintln!("[skip] 无 SAPI 英语 wav(合成方法见 AGENTS.md)");
+        return;
+    };
+    let reference = std::fs::read_to_string(std::path::Path::new(&wav).with_extension("txt"))
+        .unwrap_or_else(|e| panic!("读 {}: {e}", wav));
+    let pcm = read_wav_16k_mono(&wav);
+    let engine = engine(&path);
+    if !engine.streams() {
+        eprintln!("[skip] 轮换端到端需要流式模型(parakeet)");
+        return;
+    }
+    assert!(
+        engine.diarizes(),
+        "GGUFASR_DIARIZE_MODEL 已设置,引擎应带上 diarize 模型"
+    );
+
+    let log = Events::global();
+    let mark = log.mark();
+    let events = run_realtime_events(
+        GgufBackend::new(engine).with_diarize(DiarizeOptions::default()),
+        Config::default(), // Punct{10s,20s} + partial
+        pcm,
+    );
+    assert_streamed(&log, mark);
+    let waits = check_streaming_diarize(
+        &events,
+        &reference,
+        2,
+        10,
+        true,
+        true,
+        &rotations(&log, mark),
+    );
+    println!("rotation → commit: {waits:?} ms");
+    for wait in &waits {
+        assert!(
+            *wait < 5_000,
+            "Commit 在轮换后约 1–2s 内到达(水位线落后 ≤1.06s),不是等到下次轮换:{waits:?} ms"
+        );
+    }
+}
+
+/// 流式 diarize + 伪流式(whisper,只有段级时间戳):轮换时先带时间戳转写,
+/// 水位线后在引擎上贴 turns、重切跨换人点的行——伪流式没有 native 流,
+/// 这些 job 无流可打断。
+#[test]
+fn streaming_diarize_stamps_each_pseudo_whisper_segment() {
+    let Some(path) = model_path() else {
+        return;
+    };
+    if !path.to_ascii_lowercase().contains("whisper") {
+        return;
+    }
+    if diarize_path().is_none() {
+        eprintln!("[skip] 流式 diarize 需要 GGUFASR_DIARIZE_MODEL");
+        return;
+    }
+    if std::env::var("GGUFASR_DEVICE").as_deref() == Ok("cpu") {
+        eprintln!("[skip] CPU+whisper 超引擎 deadline(设计内),伪流式需 GPU");
+        return;
+    }
+    let Some(wav) = sapi_wav() else {
+        eprintln!("[skip] 无 SAPI 英语 wav(合成方法见 AGENTS.md)");
+        return;
+    };
+    let reference = std::fs::read_to_string(std::path::Path::new(&wav).with_extension("txt"))
+        .unwrap_or_else(|e| panic!("读 {}: {e}", wav));
+    let pcm = read_wav_16k_mono(&wav);
+    let engine = engine(&path);
+    assert!(
+        engine.diarizes(),
+        "GGUFASR_DIARIZE_MODEL 已设置,引擎应带上 diarize 模型"
+    );
+
+    let log = Events::global();
+    let mark = log.mark();
+    let events = run_realtime_events(
+        GgufBackend::pseudo_streaming(engine).with_diarize(DiarizeOptions::default()),
+        Config::default(), // Punct{10s,20s} + partial
+        pcm,
+    );
+    assert_streamed(&log, mark);
+    let waits = check_streaming_diarize(
+        &events,
+        &reference,
+        1,
+        5,
+        true,
+        false,
+        &rotations(&log, mark),
+    );
+    println!("rotation → commit: {waits:?} ms");
+    for wait in &waits {
+        assert!(
+            *wait < 5_000,
+            "Commit 在轮换后约 1–2s 内到达,不是等到下次轮换:{waits:?} ms"
+        );
+    }
+}
+
+/// 流式 diarize + 伪流式(qwen,无时间戳):文本依赖切点,只能等水位线,
+/// 到了再按终局 turn 切音频逐片转写。同 `pseudo_streaming_qwen_emits_full_events`
+/// 的输入与轮换策略;每段都是同一句话,板子前后无法从文本分辨,只查
+/// Commit 之前的前缀。
+#[test]
+fn streaming_diarize_stamps_each_pseudo_qwen_segment() {
+    let Some(path) = model_path() else {
+        return;
+    };
+    if !path.to_ascii_lowercase().contains("qwen") {
+        return;
+    }
+    if diarize_path().is_none() {
+        eprintln!("[skip] 流式 diarize 需要 GGUFASR_DIARIZE_MODEL");
+        return;
+    }
+    let wav = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../wxasr-tiny/tests/data/tts_short_1.wav"
+    );
+    let sentence = std::fs::read_to_string(std::path::Path::new(wav).with_extension("txt"))
+        .expect("tts_short_1.txt 是已知参考文本");
+    let one = read_wav_16k_mono(wav);
+    let pcm: Vec<i16> = one.repeat(3); // ×3 ≈ 15s,硬上限 4s 保证切段
+    let engine = engine(&path);
+    assert!(
+        engine.diarizes(),
+        "GGUFASR_DIARIZE_MODEL 已设置,引擎应带上 diarize 模型"
+    );
+
+    let log = Events::global();
+    let mark = log.mark();
+    let events = run_realtime_events(
+        GgufBackend::pseudo_streaming(engine).with_diarize(DiarizeOptions::default()),
+        Config {
+            rotate: wxasr_async::policy::RotatePolicy::Punct {
+                soft_ms: 1_500,
+                hard_ms: 4_000,
+            },
+            ..Config::default()
+        },
+        pcm,
+    );
+    assert_streamed(&log, mark);
+    let waits = check_streaming_diarize(
+        &events,
+        &sentence.trim().repeat(3),
+        1,
+        2,
+        false,
+        false,
+        &rotations(&log, mark),
+    );
+    println!("rotation → commit: {waits:?} ms");
+    for wait in &waits {
+        assert!(
+            *wait < 5_000,
+            "Commit 在轮换后约 2s 内到达,不是等到下次轮换:{waits:?} ms"
+        );
+    }
 }

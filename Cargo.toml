@@ -1,7 +1,10 @@
 [workspace]
 resolver = "3"
 members = [
+    # `wxasr` 是对外门面(根导出统一异步层 + gguf/provider/tiny 子模块);
+    # 其余四个也可单独依赖
     "wxasr",
+    "wxasr-tiny",
     "wxasr-async",
     'wxasr-provider',
     "gguf-asr",

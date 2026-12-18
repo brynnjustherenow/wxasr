@@ -1,120 +1,162 @@
 # wxasr
 
+[![crates.io](https://img.shields.io/crates/v/wxasr.svg)](https://crates.io/crates/wxasr)
+[![docs.rs](https://docs.rs/wxasr)](https://docs.rs/wxasr)
+[![license](https://img.shields.io/crates/l/wxasr.svg)](LICENSE)
+
 [English](README.md)
 
-Rust 离线语音识别,构建在
+Rust 离线语音识别:一套接口,两个引擎——GGUF 模型走
 [transcribe.cpp](https://github.com/brynnjustherenow/transcribe.cpp/tree/wxasr/main)
-之上的高级封装(GGUF 模型:Parakeet、Whisper、Qwen3-ASR 等)。推理本身不难,
-难的是应用真正需要的外围能力:不支持流式的模型也能流式出字、语音活动检测、
-说话人分离、带超时与回退的专用推理线程,以及能在 Android GPU 上跑的
-transcribe.cpp vendor 分支。
+(Whisper、Qwen3-ASR、Parakeet 等,Vulkan 或 Metal),微信输入法 `.xnet` 模型是纯
+Rust 实现。应用真正需要的周边能力一并带上:不支持流式的模型也能流式出字、语音
+活动检测、说话人分离、数小时音频下依然有界的上下文、带超时与回退的专用推理
+线程,以及音频采集。
 
-同时附带微信输入法 `.xnet` 模型的纯 Rust 后端,与 GGUF 后端共用同一套异步接口。
-
-## 能力
-
-- **统一异步接口** —— `wxasr-async` 在专用线程上识别,经 tokio 通道发事件:
-  `Partial`(实时文本)、`Commit`(一段定稿,会话继续)、`End`。后端实现
-  `AsrBackend` / `AsrSession` 即可接入。
-- **伪流式** —— Whisper、Qwen3-ASR 没有原生流式;GGUF 后端对增长窗口重解码,
-  产出与真流式模型语义一致的 partial / commit。Parakeet unified 走原生流式。
-- **上下文轮换** —— 共用 `RotatePolicy`(尾随静音、句末标点、硬上限)把长会话
-  切段,数小时音频下内存与延迟依然有界。
-- **VAD** —— 流式 Silero VAD(GGUF)做静音判定;模型缺失或运行失败时退化为
-  能量门。
-- **说话人分离** —— Sortformer(≤4 人)产出说话人区间,按词级时间戳对转写
-  整段切分与混合段重切。
-- **稳健的引擎** —— 单推理线程、有序命令队列、前台/后台优先级、流式收尾
-  超时回退整段、排队超时、GPU 健康检查与 CPU 回落。
-- **跨平台 GPU** —— Windows / Linux / Android 用 Vulkan,macOS / iOS 用 Metal,
-  按目标自动选择。
-- **音频采集** —— `wxasr-provider` 采集麦克风与桌面回环(cpal),统一输出
-  16kHz 单声道 i16。
-
-## 工作区
-
-```
-wxasr/            纯 Rust .xnet 推理(int8 GEMM,AVX2),伪流式
-wxasr-async/      统一异步层:识别线程 + tokio 事件桥,RotatePolicy;
-                  后端:wxasr、gguf(feature "gguf")
-wxasr-provider/   音频采集:麦克风 + 桌面回环
-gguf-asr/         基于 transcribe.cpp 的 GGUF 栈:引擎、流式会话、VAD、
-                  说话人分离与切分、GGUF 头部探测
-vendor/           transcribe.cpp 分支(submodule,分支 wxasr/main)
-```
-
-### transcribe.cpp 分支
-
-`vendor/transcribe.cpp` 跟随上游,并加入实机需要的修复:
-
-- **Android Vulkan 兼容** —— `vkGetBufferDeviceAddress` 改经设备 proc address
-  解析,驱动不支持时关闭 buffer device address(华为麒麟 / Maleoon GPU 原先
-  会崩溃)。
-- **shader 子集** —— `-DGGML_VULKAN_SHADER_TYPES` / `-DGGML_VULKAN_MUL_MAT_ID`
-  只编实际用到的量化类型(嵌入 SPIR-V 约 44 MB → 9 MB)。
-
-分支 = 上游 release tag(当前 v0.6.0)+ 两个下游补丁,按上游自己 vendor ggml 的
-方式存放:`patches/ggml/0007-vulkan-shader-subset.patch` 与
-`patches/ggml/0008-vulkan-bda-device-proc-addr.patch`(清单在 `ggml/UPSTREAM`;
-`ggml/` 是生成树,不手改)。
-
-下游 crate 可直接依赖:
+## 安装
 
 ```toml
-[patch.crates-io]
-transcribe-cpp     = { git = "https://github.com/brynnjustherenow/transcribe.cpp", branch = "wxasr/main" }
-transcribe-cpp-sys = { git = "https://github.com/brynnjustherenow/transcribe.cpp", branch = "wxasr/main" }
+[dependencies]
+wxasr = "0.1"
 ```
+
+| Feature | 默认 | 带来 | 需要 |
+|---|---|---|---|
+| `gguf` | 开 | `wxasr::gguf`、`wxasr::backend_gguf` | CMake;非 Apple 平台还需要 Vulkan SDK(`VULKAN_SDK`,MSVC 下另设 `LIB` / `INCLUDE`) |
+| `provider` | 开 | `wxasr::provider` | — |
+| `tiny` | 关 | `wxasr::tiny`、`wxasr::backend_wxasr`、`wxasr::start` | — |
+
+```toml
+wxasr = { version = "0.1", features = ["tiny"] }        # 加上 .xnet 后端
+wxasr = { version = "0.1", default-features = false }   # 完全不编原生代码
+```
+
+Apple 平台上 `gguf` 用 Xcode 的 Metal 工具链,不用 Vulkan。
 
 ## 快速开始
 
-离线整段转写:
-
-```rust
-use gguf_asr::{Device, Engine, ModelSpec};
-
-let engine = Engine::load(&ModelSpec::new("Qwen3-ASR-0.6B-Q8_0.gguf"), Device::Auto)?;
-let transcript = engine.transcribe_clip(samples_16k_f32)?.wait()?;
-println!("{}", transcript.text);
-```
-
-链式 builder + 流式(需开启 `wxasr-async` 的 `gguf` feature):
+流式识别一个模型。会话跑在自己的线程上:你在采集回调里推 16 kHz 单声道 `i16`,
+在 tokio 通道上收事件。
 
 ```rust
 use std::sync::Arc;
-use wxasr_async::backend_gguf::{DiarizeOptions, GgufBackend, PseudoOptions};
-use wxasr_async::{AsrEvent, AudioIn, Config, start_with};
+use wxasr::backend_gguf::{GgufBackend, PseudoOptions};
+use wxasr::gguf::{Device, Engine, ModelSpec};
+use wxasr::{AsrEvent, AudioIn, Config, start_with};
 
-let engine = Arc::new(gguf_asr::Engine::load_with_diarize(
-    &spec, gguf_asr::Device::Auto, Some("diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf"),
-)?);
+let spec = ModelSpec::new("Qwen3-ASR-0.6B-Q8_0.gguf");
+let engine = Arc::new(Engine::load(&spec, Device::Auto)?);
+let backend = GgufBackend::new(engine).with_pseudo_streaming(PseudoOptions::default());
 
-let backend = GgufBackend::new(engine)
-    .with_pseudo_streaming(PseudoOptions {           // 非流式模型也出中间结果
-        vad: Some(gguf_asr::SileroVad::load("silero-vad-v6.2-F32.gguf")?),
-        ..Default::default()
-    })
-    .with_diarize(DiarizeOptions::default())         // 说话人区间
-    .with_speaker_split(gguf_asr::SpeakerSplit::Auto);
+let (asr, mut events) = start_with(Box::new(backend), Config::default(), AudioIn::MONO_16K);
+asr.push(&pcm_i16);   // 同步、不丢音频
+asr.finish();         // 结束会话
 
-let (asr, mut rx) = start_with(
-    Box::new(backend),
-    Config { partial: true, ..Config::default() },
-    AudioIn::MONO_16K,
-);
-
-asr.push(&pcm_i16);                                  // 在采集回调里推入
-while let Some(ev) = rx.recv().await {
-    match ev {
-        AsrEvent::Partial(t) => println!("… {}", t.text),  // 实时,可能回改
-        AsrEvent::Commit(t) | AsrEvent::End(t) => {        // 定稿;各段带发言人与时间
-            for s in &t.segments { println!("[{:?}] {}", s.speaker, s.text); }
-        }
+let mut transcript = String::new();
+while let Some(event) = events.recv().await {
+    match event {
+        AsrEvent::Partial(text) => println!("… {}", text.content), // 实时,可能回改
+        AsrEvent::Commit(text) | AsrEvent::End(text) => transcript.push_str(&text.content),
     }
 }
 ```
 
-完整 API、轮换策略与更多用法见 [`docs/api`](docs/api/README.md)。
+整段转写,不开会话:
+
+```rust
+use wxasr::gguf::{Device, Engine, ModelSpec};
+
+let engine = Engine::load(&ModelSpec::new("Qwen3-ASR-0.6B-Q8_0.gguf"), Device::Auto)?;
+let transcribed = engine
+    .transcribe_clip(samples_16k_f32)?
+    .wait()
+    .map_err(eyre::Report::msg)?;
+println!("{}", transcribed.text());
+```
+
+麦克风或桌面回环(`DesktopAudio` 的调用方式相同):
+
+```rust
+use std::sync::Arc;
+use wxasr::provider::{AudioSource, Microphone};
+
+let (tx, rx) = std::sync::mpsc::channel();
+let mut capture = Microphone::new().start(None, Arc::new(move |pcm: &[i16]| {
+    let _ = tx.send(pcm.to_vec()); // 在音频线程上执行:尽快返回
+}))?;
+// 把 rx 转给 asr.push(..),然后:
+capture.stop();
+```
+
+说话人标签:在 ASR 模型旁边再加载一个 diarize 模型并打开。定稿文本会带上
+`segments`,每段一个 `speaker`。
+
+```rust
+use std::path::Path;
+use wxasr::backend_gguf::{DiarizeOptions, GgufBackend, PseudoOptions};
+use wxasr::gguf::{Device, Engine, ModelSpec, SpeakerSplit};
+
+let spec = ModelSpec::new("Qwen3-ASR-0.6B-Q8_0.gguf");
+let engine = Arc::new(Engine::load_with_diarize(
+    &spec,
+    Device::Auto,
+    Some(Path::new("diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf")),
+)?);
+let backend = GgufBackend::new(engine)
+    .with_pseudo_streaming(PseudoOptions::default())
+    .with_diarize(DiarizeOptions::default())
+    .with_speaker_split(SpeakerSplit::Auto);
+```
+
+微信输入法 `.xnet` 模型(`tiny` feature):
+
+```rust
+use wxasr::{start, tiny::Model, AsrEvent, Config};
+
+let model = Model::load("model-dir")?; // 目录里放 .xnet 文件和 dict.decoder.utf8.txt
+let (asr, mut events) = start(model, Config::default());
+```
+
+## 事件
+
+| 事件 | 含义 |
+|---|---|
+| `Partial` | 当前段的实时文本;投机结果,可能回改 |
+| `Commit` | 一段定稿,由上下文轮换产生;会话继续 |
+| `End` | 会话结束时的最后一段;空文本不发,最多一个 |
+
+事件序是 `(Partial* Commit)* Partial* End?`,然后通道关闭——会话结束以通道关闭
+为准,不是 `End`。完整转写 = 按序拼接所有 `Commit` 与 `End`。开着流式 diarize 时,
+已关闭但还在等说话人的段,它的文本留在 `Partial` 的开头,直到它的 `Commit` 切出。
+
+## 你能得到什么
+
+- **一套异步接口接所有后端** —— `AsrBackend` / `AsrSession` 就是全部契约;自己写的
+  后端经 `start_with` 接入,共享线程、通道与事件流。
+- **伪流式** —— Whisper、Qwen3-ASR 没有原生流式;对增长窗口重解码,发出与流式
+  模型相同的 partial / commit 事件。Parakeet 走原生流式。
+- **上下文轮换** —— 长会话由 `RotatePolicy` 切段(尾随静音、句末标点、硬上限),
+  数小时音频下内存与延迟依然有界。
+- **VAD** —— 流式 Silero VAD 做静音判定;模型缺失或运行失败时退化为能量门。
+- **说话人分离** —— Sortformer(≤4 人)在引擎旁边的独立线程上运行;按词级时间戳
+  对转写整段切分与混合段重切,说话人 id 整个会话稳定。
+- **稳健的引擎** —— 单推理线程、有序命令队列、前台/后台优先级、流式收尾超时
+  回退整段、排队超时、GPU 健康检查与 CPU 回落。
+- **跨平台 GPU** —— Windows / Linux / Android 用 Vulkan,macOS / iOS 用 Metal,
+  按目标自动选择。
+- **音频采集** —— 麦克风与桌面回环(cpal),统一输出 16 kHz 单声道 `i16`。
+
+## Crates
+
+`wxasr` 是门面;每个部分也都单独发布。
+
+| Crate | 职责 |
+|---|---|
+| `wxasr` | 门面:根就是统一异步层;`gguf`、`provider`、`tiny` 是按 feature 开启的子模块 |
+| `wxasr-async` | 统一异步层:`AsrBackend` / `AsrSession`、事件、轮换策略 |
+| `gguf-asr` | GGUF 推理栈:引擎线程、流式会话、离线整段、VAD、说话人分离 |
+| `wxasr-provider` | 音频采集:麦克风、桌面回环 |
+| `wxasr-tiny` | `.xnet` 模型的纯 Rust 推理 |
 
 ## 模型
 
@@ -128,21 +170,29 @@ while let Some(ev) = rx.recv().await {
 | `silero-vad-v6.2-F32` | VAD |
 | `diar_streaming_sortformer_4spk-v2.1-Q8_0` | 说话人分离(≤4 人) |
 
-`.xnet` 后端需要微信输入法离线语音包(`*.xnet` 与 `dict.decoder.utf8.txt`
-放同一目录),请自行获取。
+`.xnet` 后端需要微信输入法离线语音包(一个 `.xnet` 文件与
+`dict.decoder.utf8.txt` 放同一目录),请自行获取。
 
-## 构建
+## transcribe.cpp 分支
 
-GGUF 栈要编译 transcribe.cpp 的 C++ 部分,需要 **CMake**;非 Apple 平台还需要
-**Vulkan SDK**(`VULKAN_SDK`、`LIB`、`INCLUDE`)。Windows 上 `justfile` 已设好:
+仓库构建时用的是 transcribe.cpp 的一个分支
+[`wxasr/main`](https://github.com/brynnjustherenow/transcribe.cpp/tree/wxasr/main):
+跟随上游,并带上实机需要的修复:
 
-```powershell
-just check-gguf          # 含 gguf 后端的类型检查
-just live-gguf qwen      # 实时转写桌面音频
+- **Android Vulkan 兼容** —— `vkGetBufferDeviceAddress` 改经设备 proc address
+  解析,驱动不支持时关闭 buffer device address(华为麒麟 / Maleoon GPU 原先
+  会崩溃)。
+- **shader 子集** —— `-DGGML_VULKAN_SHADER_TYPES` / `-DGGML_VULKAN_MUL_MAT_ID`
+  只编实际用到的量化类型(嵌入 SPIR-V 约 44 MB → 9 MB)。
+
+发布到 crates.io 的 crate 依赖的是上游在 crates.io 上的版本,不带分支也能构建。
+要带上分支的修复,在你自己的工作区里 patch 进来:
+
+```toml
+[patch.crates-io]
+transcribe-cpp     = { git = "https://github.com/brynnjustherenow/transcribe.cpp", branch = "wxasr/main" }
+transcribe-cpp-sys = { git = "https://github.com/brynnjustherenow/transcribe.cpp", branch = "wxasr/main" }
 ```
-
-纯 `.xnet` 路径(`wxasr`、不开 `gguf` 的 `wxasr-async`)无原生依赖。依赖模型的
-测试由 `GGUFASR_MODEL`、`GGUFASR_VAD_MODEL`、`GGUFASR_DIARIZE_MODEL` 门控。
 
 ## 致谢与许可
 

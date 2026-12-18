@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
-use wxasr::{Model, xnet};
+use wxasr_tiny::{Model, xnet};
 
 fn model_dir() -> Option<PathBuf> {
     let d = std::env::var("WXASR_MODEL")
@@ -375,7 +375,7 @@ fn rtf_under_one() {
     let secs = pcm.len() as f64 / 16000.0;
 
     // 预热（线程池、页缓存）
-    let mut f = wxasr::Fbank::new();
+    let mut f = wxasr_tiny::Fbank::new();
     let mut frames = Vec::new();
     f.push(&pcm, &mut frames);
     let _ = model.forward(&frames);

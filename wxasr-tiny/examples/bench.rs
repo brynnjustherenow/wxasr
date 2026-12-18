@@ -4,7 +4,7 @@
 //! `cargo run --release --example bench -- <模型目录> a.wav [b.wav ...]`
 
 use std::time::Instant;
-use wxasr::Model;
+use wxasr_tiny::Model;
 
 /// 与 tests/integration.rs 相同的字错率（只比较字母数字）
 fn cer(reference: &str, hypothesis: &str) -> f64 {

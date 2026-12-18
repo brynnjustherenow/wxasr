@@ -3,6 +3,9 @@
 wxasr 家族的跨平台音频采集层：把设备原生格式（采样率/通道/样本类型）
 统一转换为 **16kHz 单声道 i16 PCM** 投递给回调。
 
+> 通常直接用门面 crate [wxasr](../README.md)：采集在 `wxasr::provider`（默认
+> 开启的 `provider` feature），识别在它的根。
+
 ## 提供者
 
 | 提供者 | 平台 | 机制 |
@@ -25,7 +28,7 @@ let mut capture = src.start(None, Arc::new(|pcm: &[i16]| {
 // drop(capture) 或 capture.stop() 停止
 ```
 
-`start(device: Option<&str>, sink)` 可按名选设备；`devices()` 列出可用项。
+`start(device: Option<&str>, sink)` 可按名选设备；`src.devices()` 列出可用项。
 `sink` 在音频线程上执行，必须快速返回（转发给通道即可）。
 
 ## 工具
@@ -36,11 +39,12 @@ cargo run --release --example probe -- 3
 
 # 桌面音频 → 识别 → 每句一行 txt（--play 自测用，会播放指定 wav）
 cargo run --release --example desktop_txt -- <模型目录> out.txt `
-    --play ../wxasr/tests/data/tts_short_1.wav --secs 15
+    --play ../wxasr-tiny/tests/data/tts_short_1.wav --secs 15
 ```
 
 `desktop_txt` 捕获的是整个系统混音——机器上同时在放的音乐/视频
-也会被转写进去。
+也会被转写进去。它和 `live_desktop` 依赖 `wxasr-async`，只在仓库里，
+不随 crates.io 的包发布（发布的包里只带 `probe`）。
 
 ## 实测（Windows / WASAPI）
 

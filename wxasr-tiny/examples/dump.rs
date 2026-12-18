@@ -3,7 +3,7 @@
 //! 用法：`cargo run --release --example dump -- <模型目录>`
 
 use memmap2::Mmap;
-use wxasr::xnet;
+use wxasr_tiny::xnet;
 
 fn main() {
     let dir = std::env::args()

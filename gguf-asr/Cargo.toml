@@ -4,6 +4,12 @@ version = "0.1.0"
 edition = "2024"
 description = "Standalone GGUF speech-to-text inference stack inspired by Hex, reimplemented and extended (engine thread, streaming, diarization, offline fallback)"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/brynnjustherenow/wxasr"
+keywords = ["asr", "speech-recognition", "stt", "gguf", "whisper"]
+categories = ["multimedia::audio", "api-bindings"]
+# 打包清单:本地的测试音频(gitignore)永不进包
+include = ["src/**", "examples/**", "Cargo.toml", "README.md", "LICENSE*"]
 
 [dependencies]
 eyre = "0.6.14"

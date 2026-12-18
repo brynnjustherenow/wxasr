@@ -17,7 +17,7 @@
 //!
 //! 轮换产生 [`Commit`](crate::AsrEvent::Commit)(段文本,会话继续);
 //! [`finish`](AsrSession::finish) 定稿最后一段为 [`End`](crate::AsrEvent::End)。
-//! 判定与 wxasr 后端共用 [`RotatePolicy`](crate::policy::RotatePolicy):
+//! 判定与 `backend_wxasr` 共用 [`RotatePolicy`](crate::policy::RotatePolicy):
 //!
 //! - `stream_ms`:当前流喂入的音频毫秒;
 //! - `silence_ms`:尾随静音——Silero VAD 流式概率([`GgufBackend::with_vad`],
@@ -26,7 +26,7 @@
 //! - `punct_ms`:committed 文本新增句末标点时的 `stream_ms`。committed
 //!   即流式稳定前缀,比音频滞后 ≤~1s(解码延迟)——`Commit` 因此可能
 //!   含标点之后的几个滞后词。gguf 后端无 `rotate_at_punct` 等价物,切点 =
-//!   判定时刻(而非标点位置),与 wxasr 后端的差异在此。
+//!   判定时刻(而非标点位置),与 `backend_wxasr` 的差异在此。
 //!
 //! 未开伪流式时,非流式模型(whisper/qwen)committed 永不增长,Punct
 //! 永不触发,只有 `hard_ms` 起效——每段整段转写(fallback 天然退化成
@@ -52,34 +52,80 @@
 //! # 说话人分离(diarization)
 //!
 //! 引擎带独立 diarize 模型(`Engine::load_with_diarize`,sortformer)时,
-//! 后端持 [`DiarizeTrack`]:滚动会话缓冲(轮换不清零、按 `window_ms`
-//! 截尾)+ 定稿时的一次 diarize run。sortformer 的 speaker_id 只在单次
-//! run 内自洽,按滚动窗口重跑使窗口内 ID 稳定(plan §4 方案 A;
-//! `window_ms = 0` 退化为仅当前段,方案 B)。装配(流式与伪流式同一套):
-//! **Commit/End 时** `diarize(窗口)` → turns 折算到段时间轴 →
-//! `transcribe_clip_turns(段, turns, split)` 整段权威转写并归并 speaker →
-//! [`asr_text`] 直通(全段同人上浮整段 `speaker`,混合多人时顶层
-//! `speaker = None`、分段各带)。`Partial` 永不带
-//! speaker(契约:富字段只在定稿到齐)。流式路径由此用权威转写取代
-//! native 流定稿(轮换 = 关流不排空 + 整段重转);diarize 未配置/加载
-//! 失败/run 失败一律降级 `speaker = None` + warn once,转写主路径与无
-//! diarize 时零差异。
+//! `with_diarize` 之后**默认走流式**:每个会话在 [`open`](AsrBackend::open)
+//! 时拿到一个独占的 diarize 实例(`Engine::streaming_diarizer`:自己的线程
+//! `ggufasr-diarize`,`LowLatency` 档),与 ASR 引擎并行计算;一条会话一条
+//! diarize 流喂到底,speaker_id 整个会话稳定。离线 run 的 speaker_id 只在
+//! 单次 run 内自洽——滚动窗口把早先的说话人截掉之后,相距较远的段之间同
+//! 一个人会重新编号——流式消掉的就是这个根因。
+//!
+//! diarize 的水位线(`processed_ms`:这条线之前的 turn 都是终局)落后音频
+//! ≤1.06s,轮换关段时这一段的 speaker 还没定。会话既不等也不盲发(状态机
+//! 是 `stream::StreamCommit`):旧段进队列,**文本留在 Partial 的前缀里**
+//! ——新流的 Partial 以它开头,板上不跳;水位线越过段尾才带终局 speaker
+//! 切出 [`Commit`](crate::AsrEvent::Commit),紧接着一条只含新段文本的
+//! Partial 让板子归位。事件序仍是 `(Partial* Commit)* Partial* End?`,没有
+//! 新增事件,`Commit` 的 speaker 是终局的;`finish` 时 flush,排最后的段是
+//! [`End`](crate::AsrEvent::End)。两次轮换间隔短于水位线滞后时,队列按
+//! FIFO 依次切出,Partial 的前缀是队列里各段文本的拼接。
+//!
+//! 旧段文本从哪来、怎么对齐 turn,按**引擎真值**分三种,不分家族
+//! (`stream::Plan::for_model`;`with_speaker_split` 的 `Auto` 由引擎解析):
+//! - 词级时间戳(parakeet):轮换时 `transcribe_clip_timed` 带时间戳转写一次
+//!   (阻塞约一次转写,同离线装配),水位线后 `resegment_by_speakers` 在换人点
+//!   两侧的词之间切行、贴 speaker——纯文本操作,不碰 ASR 模型;
+//! - 只有段级时间戳(whisper):同样先转写,水位线后 `resplit_with_turns`
+//!   把跨换人点的行切音频重转写(`resplit_mixed_segments`);
+//! - 无时间戳(qwen):文本依赖切点,只能等水位线,到了再按终局 turn 切音频、
+//!   逐片转写(`split_transcript`)。
+//!
+//! `Off` 只按行贴 speaker,不切分。
+//!
+//! **与引擎的互斥**:引擎同时只有一条 native 流,离线转写与离线 diarize
+//! 的 job 都会打断开着的那条。所以轮换时的转写在**关旧流之后、开新流
+//! 之前**做;水位线之后还要回引擎的两种(段级重切、整段切分)只在没有
+//! native 流的会话上走流式(伪流式,或本来就不能流式的模型)——能 native
+//! 流式的模型配上它们时退回离线路径,告警一次。diarize 流中途死掉后,段
+//! 改由引擎的离线 diarize 兜底:没有 native 流的会话立刻切出;native 流
+//! 会话等到下次轮换(两次流之间)再切,其间已入队的段留在 Partial 前缀里。
+//!
+//! **兜底**(都只告警一次,转写主路径与无 diarize 时零差异):流式起不来
+//! ——设备是 CPU(`LowLatency` 档在 CPU 上约等于实时,跑不动)、模型不支持
+//! 流式、文件缺失——[`open`](AsrBackend::open) 时就退回离线滚动窗口;流
+//! 中途失败则此后的段(含已入队的)走离线 turns;引擎没带 diarize 模型时
+//! speaker 恒 `None`。
+//!
+//! **离线路径(即将废弃)**:[`DiarizeTrack`] 滚动会话缓冲(轮换不清零、按
+//! `window_ms` 截尾)+ 定稿时的一次 diarize run:Commit/End 时
+//! `diarize(窗口)` → turns 折算到段时间轴 → `transcribe_clip_turns(段,
+//! turns, split)` 整段权威转写并归并 speaker,定稿因此阻塞到 diarize 与
+//! 转写都做完。它是流式的兜底,[`GgufBackend::with_offline_diarize`] 是
+//! 显式逃生口。
+//!
+//! 两条路径的直通一致([`asr_text`]):全段同人上浮整段 `speaker`,混合
+//! 多人时顶层 `speaker = None`、分段各带;`Partial` 永不带 speaker
+//! (契约:富字段只在定稿到齐);Commit/End 的时间戳在会话时间轴上。
 //!
 //! **说话人切分(speaker split)**:归并之上,把"谁在哪换的话"变成分段
 //! 边界的增强,由 `split`(`SpeakerSplit`,默认 `Auto` = 引擎按模型真值
-//! 解析,加载前的头部快猜见 `gguf_asr::speaker_split_for`)控制:
+//! 解析,加载前的头部快猜见 `gguf_asr::speaker_split_for`)控制,流式与离线
+//! 两条路径都按它选切法:
 //! - 无时间戳模型(qwen 整段只有一条 segment,无从按时间戳归并)→
 //!   **整段切分转写**:按 turns 在说话人变化处切音频、逐片转写,一次
 //!   定稿携带多段多 speaker(`gguf_asr::split_transcript`);
 //! - 有时间戳模型(whisper/parakeet)→ **仅混合段重切**:保留模型自己的
 //!   分段与时间戳,只对区间内部跨了换人点的段切分重转写
-//!   (`gguf_asr::resplit_mixed_segments`),其余段零额外转写。
+//!   (`gguf_asr::resplit_mixed_segments`;词级时间戳的模型在流式路径上
+//!   直接按词切行),其余段零额外转写。
+//!
 //! `Off` 退回纯归并。builder 上 `with_speaker_split` 以 typestate 只挂在
 //! `with_diarize` 之后(split 依赖 diarize,顺序错是编译错误);引擎未
 //! 装配 diarize 模型时 turns 恒空,split 无害无效(纵深防御)。
 
 use std::marker::PhantomData;
 use std::sync::Arc;
+
+mod stream;
 
 use crate::policy::{RotateCtx, RotatePolicy};
 use crate::preprocess::InputConverter;
@@ -90,6 +136,7 @@ use gguf_asr::{
     Engine, ModelSpec, SessionEvent, SileroVad, SpeakerSplit, SpeakerTurn, StreamingSession,
     Transcript,
 };
+use stream::{Batched, OfflineTurns, Plan, StreamCommit, TimedTranscriber, TurnTranscriber};
 
 /// 句末标点(与 policy 的 `Punct` 语义一致:切在句界,Commit 以完整句
 /// 收尾;逗号/顿号不是句界,不触发)
@@ -130,6 +177,10 @@ pub struct GgufBackend<S = NoDiarize> {
     /// 定稿的说话人切分策略,默认 `Auto`(按引擎真值:无时间戳模型整段
     /// 切分、有时间戳模型仅混合段重切)。仅 diarize 实际装配时生效。
     split: SpeakerSplit,
+    /// diarize 走流式(`with_diarize` 之后的默认):diarize 与 ASR 并行,
+    /// 旧段文本留在 Partial 里等 speaker 终局后切出 Commit。`false` =
+    /// 离线滚动窗口(即将废弃,[`GgufBackend::with_offline_diarize`])。
+    streaming_diarize: bool,
     /// 术语表(优先级序):每个会话开启时交给引擎,该会话的转写与流偏向
     /// 这些词。按模型能力适配、不分家族——不支持的模型忽略并告警
     /// (`Engine::accepts_vocabulary`)。空 = 不用术语表。
@@ -159,14 +210,15 @@ impl Default for PseudoOptions {
     }
 }
 
-/// 说话人分离专属参数([`GgufBackend::with_pseudo_and_diarize`] 的后端
-/// 构造参数,不进 `Config`——契约:后端专属配置走构造函数)。引擎须以
+/// 说话人分离专属参数([`GgufBackend::with_diarize`] 的后端构造参数,
+/// 不进 `Config`——契约:后端专属配置走构造函数)。引擎须以
 /// [`gguf_asr::Engine::load_with_diarize`] 带独立 diarize 模型加载;未带
 /// 则装配自动降级(转写正常,`speaker = None`)。
 pub struct DiarizeOptions {
-    /// diarize run 的滚动会话窗口(毫秒):每次定稿对窗口内音频重跑,
-    /// 使 speaker_id 在窗口内稳定(plan §4 方案 A)。默认 120_000。
-    /// `0` = 仅当前段(方案 B,跨段 ID 可能翻转)。
+    /// 离线 diarize 的滚动会话窗口(毫秒),**即将废弃**:每次定稿对窗口内
+    /// 音频重跑一次 diarize,使 speaker_id 在窗口内稳定(plan §4 方案 A)。
+    /// 默认 120_000;`0` = 仅当前段(方案 B,跨段 ID 可能翻转)。默认的
+    /// 流式 diarize 不看这个字段。
     pub window_ms: u32,
 }
 
@@ -186,6 +238,7 @@ impl GgufBackend<NoDiarize> {
             pseudo: None,
             diarize: None,
             split: SpeakerSplit::Auto,
+            streaming_diarize: true,
             vocabulary: Vec::new(),
             _state: PhantomData,
         }
@@ -200,6 +253,7 @@ impl GgufBackend<NoDiarize> {
             pseudo: None,
             diarize: None,
             split: SpeakerSplit::Auto,
+            streaming_diarize: true,
             vocabulary: Vec::new(),
             _state: PhantomData,
         }
@@ -222,6 +276,7 @@ impl GgufBackend<NoDiarize> {
             pseudo: Some(opts.partial_every_ms),
             diarize: None,
             split: SpeakerSplit::Auto,
+            streaming_diarize: true,
             vocabulary: Vec::new(),
             _state: PhantomData,
         }
@@ -235,6 +290,7 @@ impl GgufBackend<NoDiarize> {
             pseudo: None,
             diarize: None,
             split: SpeakerSplit::Auto,
+            streaming_diarize: true,
             vocabulary: Vec::new(),
             _state: PhantomData,
         })
@@ -252,6 +308,7 @@ impl GgufBackend<NoDiarize> {
             pseudo: None,
             diarize: None,
             split: SpeakerSplit::Auto,
+            streaming_diarize: true,
             vocabulary: Vec::new(),
             _state: PhantomData,
         })
@@ -281,9 +338,11 @@ impl<S> GgufBackend<S> {
     }
 
     /// 说话人分离(进入 [`HasDiarize`] 状态,`with_speaker_split` 从此
-    /// 可达):定稿时对滚动窗口跑 diarize、归并 speaker。引擎须以
-    /// `Engine::load_with_diarize` 带独立 diarize 模型加载;未带则装配
-    /// 自动降级(转写正常,`speaker = None`)。
+    /// 可达):默认走**流式** diarize——diarize 与 ASR 并行,轮换后旧段
+    /// 文本留在 Partial 里,等 speaker 终局再切出 Commit(见模块文档
+    /// "说话人分离"一节)。流式起不来时(无 GPU、模型不支持、流失败)
+    /// 退回离线滚动窗口。引擎须以 `Engine::load_with_diarize` 带独立
+    /// diarize 模型加载;未带则装配自动降级(转写正常,`speaker = None`)。
     pub fn with_diarize(self, opts: DiarizeOptions) -> GgufBackend<HasDiarize> {
         let GgufBackend {
             engine,
@@ -291,6 +350,7 @@ impl<S> GgufBackend<S> {
             pseudo,
             diarize: _,
             split,
+            streaming_diarize,
             vocabulary,
             _state,
         } = self;
@@ -300,6 +360,7 @@ impl<S> GgufBackend<S> {
             pseudo,
             diarize: Some(opts),
             split,
+            streaming_diarize,
             vocabulary,
             _state: PhantomData,
         }
@@ -318,6 +379,14 @@ impl GgufBackend<HasDiarize> {
         self
     }
 
+    /// 离线 diarize(即将废弃):每次定稿对滚动会话窗口重跑一次 diarize,
+    /// 定稿因此阻塞到 diarize 与转写都做完,相距较远的段之间 speaker id
+    /// 也可能翻转。默认已是流式([`Self::with_diarize`]),这里只作逃生口。
+    pub fn with_offline_diarize(mut self) -> Self {
+        self.streaming_diarize = false;
+        self
+    }
+
     /// 伪流式 + 说话人分离([`Self::with_pseudo`] 与 diarize 的组合):
     /// Commit/End 事件带 speaker(引擎需 `load_with_diarize`)。见模块
     /// 文档"说话人分离"一节。返回 [`HasDiarize`] 状态,可继续
@@ -333,6 +402,7 @@ impl GgufBackend<HasDiarize> {
             pseudo: Some(opts.partial_every_ms),
             diarize: Some(diarize),
             split: SpeakerSplit::Auto,
+            streaming_diarize: true,
             vocabulary: Vec::new(),
             _state: PhantomData,
         }
@@ -470,12 +540,18 @@ impl<S: Send + Sync> AsrBackend for GgufBackend<S> {
             None => None,
         };
         let silence = vad.map_or(SilenceSource::default(), SilenceSource::Vad);
-        // diarize 后端开启但引擎未带 diarize 模型:构造 track 也无妨——
-        // 首次 run 即失败降级(warn once),转写主路径零影响
-        let diarize = self
-            .diarize
-            .as_ref()
-            .map(|opts| DiarizeTrack::new(&self.engine, opts.window_ms));
+        // 流式 diarize 是默认;它没起来时(没开、显式离线、引擎没带模型、
+        // 无 GPU、模型不支持)才构造离线的滚动窗口 track
+        let commit = self.streaming_commit();
+        let diarize = if commit.is_some() {
+            None
+        } else {
+            // diarize 后端开启但引擎未带 diarize 模型:构造 track 也无妨——
+            // 首次 run 即失败降级(warn once),转写主路径零影响
+            self.diarize
+                .as_ref()
+                .map(|opts| DiarizeTrack::new(&self.engine, opts.window_ms))
+        };
         // 伪流式仅在模型此设备不能真流式时生效;能流式则自动升级
         // (伪流式后端拿 parakeet 也不退化)
         if let Some(partial_every_ms) = self.pseudo
@@ -486,6 +562,7 @@ impl<S: Send + Sync> AsrBackend for GgufBackend<S> {
                 convert,
                 silence,
                 diarize,
+                commit,
                 cfg.rotate.clone(),
                 cfg.partial,
                 partial_every_ms,
@@ -495,21 +572,101 @@ impl<S: Send + Sync> AsrBackend for GgufBackend<S> {
         Ok(Box::new(GgufStream {
             engine: self.engine.clone(),
             session: StreamingSession::open(self.engine.clone(), cfg.partial),
-            // diarize 定稿装配的整段转写入口(仅 diarize 开启时使用)
+            // diarize 定稿装配的整段转写入口(仅离线 diarize 时使用)
             transcribe: engine_segment_transcriber(self.engine.clone(), self.split),
             diarize,
+            commit,
             convert,
             partial: cfg.partial,
             rotate: cfg.rotate.clone(),
             silence,
             f32: Vec::new(),
+            live: String::new(),
             segment: Vec::new(),
             speech_seen: false,
             stream_ms: 0,
             session_ms: 0,
+            fed: 0,
             punct_ms: None,
             committed_len: 0,
         }))
+    }
+}
+
+impl<S> GgufBackend<S> {
+    /// 流式 diarize 的会话侧状态([`StreamCommit`])。`None` = 这个会话
+    /// 不走流式:没开 diarize、显式选了离线([`Self::with_offline_diarize`]),
+    /// 或者流式起不来——引擎没带 diarize 模型、设备是 CPU、模型不支持,
+    /// 或者这个切分在水位线之后还要回引擎而会话自己有 native 流(会打断
+    /// 它)。后两种会告警,由 [`Self::open`] 退回离线滚动窗口。
+    fn streaming_commit(&self) -> Option<StreamCommit> {
+        if !self.streaming_diarize || self.diarize.is_none() {
+            return None;
+        }
+        self.engine.diarize_model()?;
+        let split = match self.split {
+            SpeakerSplit::Auto => self.engine.speaker_split(),
+            split => split,
+        };
+        let plan = Plan::for_model(split, self.engine.timestamps());
+        // 段级重切、整段切分在 diarize 追上之后才回引擎做,而引擎的 job
+        // 会打断开着的 native 流:能流式的模型上不进流式
+        if plan.stamps_on_the_engine() && self.engine.streams() {
+            tracing::warn!(
+                ?plan,
+                "this speaker split finishes its segments on the engine, which would interrupt the session's live stream; the session takes the offline diarize"
+            );
+            return None;
+        }
+        let diarizer = match self.engine.streaming_diarizer() {
+            Some(Ok(diarizer)) => diarizer,
+            Some(Err(error)) => {
+                tracing::warn!(
+                    error = format!("{error:#}"),
+                    "streaming diarization is unavailable here; this session takes the offline diarize"
+                );
+                return None;
+            }
+            None => return None,
+        };
+        let split = match self.split {
+            SpeakerSplit::Auto => self.engine.speaker_split(),
+            split => split,
+        };
+        let plan = Plan::for_model(split, self.engine.timestamps());
+        let timed: TimedTranscriber = {
+            let engine = self.engine.clone();
+            Box::new(move |pcm| {
+                engine
+                    .transcribe_clip_timed(pcm.to_vec())
+                    .ok()?
+                    .wait()
+                    .ok()
+                    .map(|done| done.transcript)
+            })
+        };
+        let with_turns: TurnTranscriber = {
+            let engine = self.engine.clone();
+            Box::new(move |pcm, timed, turns| {
+                let turns = turns.to_vec();
+                let pending = match timed {
+                    Some(transcript) => engine.resplit_with_turns(pcm.to_vec(), transcript, turns),
+                    None => engine.transcribe_clip_turns(pcm.to_vec(), turns, SpeakerSplit::Pieces),
+                };
+                pending.ok()?.wait().ok().map(|done| done.transcript)
+            })
+        };
+        let fallback: OfflineTurns = {
+            let engine = self.engine.clone();
+            Box::new(move |pcm| engine.diarize(pcm).ok()?.wait().ok())
+        };
+        Some(StreamCommit::new(
+            Box::new(Batched::new(diarizer)),
+            plan,
+            timed,
+            with_turns,
+            fallback,
+        ))
     }
 }
 
@@ -540,11 +697,16 @@ pub struct GgufStream {
     session: StreamingSession,
     /// diarize 定稿装配的整段转写入口(仅 diarize 开启时使用)
     transcribe: SegmentTranscriber,
-    /// 说话人分离状态(`None` = 未配置,定稿走 native 流文本)
+    /// 离线 diarize 的会话状态(`None` = 未启用)
     diarize: Option<DiarizeTrack>,
+    /// 流式 diarize 的会话侧状态(`None` = 未启用):轮换后旧段进它的
+    /// 队列,文本留在 Partial 里,diarize 追上后切出 Commit
+    commit: Option<StreamCommit>,
     convert: InputConverter,
     /// 开新流时透传给 `StreamingSession::open`
     partial: bool,
+    /// 当前流最近一次 Partial 的文本,不带 [`Self::commit`] 的前缀
+    live: String,
     rotate: RotatePolicy,
     /// 静音信号源(VAD 或能量门),轮换不清零
     silence: SilenceSource,
@@ -560,6 +722,10 @@ pub struct GgufStream {
     /// 自会话起点累计的音频毫秒(轮换不清零;Commit/End 时间戳平移到
     /// 会话时间轴用,契约:相对会话起点)
     session_ms: u32,
+    /// 自会话起点交给流式 diarize 的样本数(仅它开启时累计)。diarize 的
+    /// 时间轴按样本折算:逐块取整的毫秒计数在块长不是 16 的倍数时(重
+    /// 采样后的块)会随会话漂移,对不上 diarize 的水位线
+    fed: usize,
     /// committed 文本最近一次出现句末标点的位置;无则 `None`
     punct_ms: Option<u32>,
     /// committed 文本长度游标(字节;committed 在一个流内只增,游标单调)
@@ -577,18 +743,25 @@ impl GgufStream {
         gguf_asr::audio::i16_to_f32(pcm, &mut self.f32);
         let (silence_ms, is_speech) = self.silence.feed(pcm, &self.f32);
         self.speech_seen |= is_speech;
-        if self.diarize.is_some() {
+        if self.diarize.is_some() || self.commit.is_some() {
             self.segment.extend_from_slice(&self.f32);
-            if let Some(track) = &mut self.diarize {
-                track.push(&self.f32);
-            }
         }
+        if let Some(track) = &mut self.diarize {
+            track.push(&self.f32);
+        }
+        if let Some(commit) = &mut self.commit {
+            commit.push(&self.f32);
+            self.fed += self.f32.len();
+        }
+        let prefix = self.partial_prefix();
         self.session.push(
             pcm,
             &mut Bridge {
                 out,
                 final_as: FinalAs::End,
                 offset: 0,
+                prefix: prefix.as_str(),
+                live: &mut self.live,
             },
         );
         self.stream_ms += ms;
@@ -609,6 +782,49 @@ impl GgufStream {
         {
             self.rotate_stream(out);
         }
+        self.settle(out);
+    }
+
+    /// 未定稿旧段的文本:流式 diarize 的每个 Partial 以它开头,直到那些
+    /// 段切出成 Commit;没开流式 diarize 时恒为空。
+    fn partial_prefix(&self) -> String {
+        self.commit
+            .as_ref()
+            .map_or_else(String::new, |commit| commit.prefix())
+    }
+
+    /// 流式 diarize:diarize 已经追上的旧段此刻切出成 Commit(时间戳
+    /// 已在会话时间轴上),随后让板子只剩当前流的文本。
+    fn settle(&mut self, out: &mut dyn AsrEvents) {
+        let Some(commit) = self.commit.as_mut() else {
+            return;
+        };
+        commit.poll();
+        // 要回引擎做的切出(流死之后每段都走离线 diarize 兜底)会打断本会话
+        // 的 native 流:流还开着就等下次轮换(两次流之间)再切
+        if commit.stamps_on_the_engine() && self.session.is_streaming() {
+            return;
+        }
+        let mut committed = false;
+        while let Some(transcript) = commit.commit_ready() {
+            committed = true;
+            emit_final(Some(transcript), out, FinalAs::Commit, 0);
+        }
+        if committed {
+            self.show_partial(out);
+        }
+    }
+
+    /// 以当前的前缀和当前流文本发一条 Partial(空文本不发;没开 partial
+    /// 不发)。
+    fn show_partial(&mut self, out: &mut dyn AsrEvents) {
+        let text = join_partial(&self.partial_prefix(), &self.live);
+        if !self.partial || text.is_empty() {
+            return;
+        }
+        if !out.emit(AsrEvent::Partial(AsrText::plain(text))) {
+            self.session.close();
+        }
     }
 
     /// 当前流在会话时间轴上的起点(毫秒):累计喂入 − 当前流已喂入。
@@ -625,6 +841,28 @@ impl GgufStream {
         self.committed_len = 0;
         self.speech_seen = false;
         self.segment.clear();
+        self.live.clear();
+    }
+
+    /// 流式 diarize 的轮换第一步:native 流不排空直接关(同离线装配,
+    /// 段音频已自持),段与它目前的文本交给 [`StreamCommit::rotate`]。
+    /// 段的 speaker 终局之前它的文本留在 Partial 的前缀里。
+    fn queue_segment(&mut self) {
+        self.session.close();
+        let segment = std::mem::take(&mut self.segment);
+        let shown = std::mem::take(&mut self.live);
+        let speech_seen = self.speech_seen;
+        if let Some(commit) = self.commit.as_mut() {
+            let end = self.fed;
+            let start = end - segment.len();
+            commit.rotate(
+                (start / 16) as i64,
+                (end / 16) as i64,
+                segment,
+                shown,
+                speech_seen,
+            );
+        }
     }
 
     /// diarize 定稿装配:native 流**不排空直接关**(文本弃用,段音频
@@ -648,6 +886,15 @@ impl GgufStream {
     /// (带 speaker 归并)取代流定稿——流式/伪流式同一装配。
     fn rotate_stream(&mut self, out: &mut dyn AsrEvents) {
         let offset = self.stream_offset_ms();
+        if self.commit.is_some() {
+            // 流式 diarize:旧段进队列。能切出的(diarize 已追上、或流已
+            // 死)在开新流**之前**切出——流死后要回引擎兜底,不能打断新流;
+            // 没切出的留在 Partial 前缀里,由之后的 `settle` 切出
+            self.queue_segment();
+            self.settle(out);
+            self.start_new_stream();
+            return;
+        }
         if self.diarize.is_some() {
             let transcript = self.commit_segment_with_turns();
             self.start_new_stream();
@@ -658,6 +905,8 @@ impl GgufStream {
             out,
             final_as: FinalAs::Commit,
             offset,
+            prefix: "",
+            live: &mut self.live,
         });
         self.start_new_stream();
     }
@@ -678,23 +927,54 @@ impl AsrSession for GgufStream {
         if !tail.is_empty() {
             self.f32.clear();
             gguf_asr::audio::i16_to_f32(&tail, &mut self.f32);
-            if self.diarize.is_some() {
+            if self.diarize.is_some() || self.commit.is_some() {
                 self.segment.extend_from_slice(&self.f32);
-                if let Some(track) = &mut self.diarize {
-                    track.push(&self.f32);
-                }
-            } else {
+            }
+            if let Some(track) = &mut self.diarize {
+                track.push(&self.f32);
+            }
+            if let Some(commit) = &mut self.commit {
+                commit.push(&self.f32);
+                self.fed += self.f32.len();
+            }
+            if self.diarize.is_none() && self.commit.is_none() {
                 self.session.push(
                     &tail,
                     &mut Bridge {
                         out,
                         final_as: FinalAs::End,
                         offset: 0,
+                        prefix: "",
+                        live: &mut self.live,
                     },
                 );
             }
         }
         let offset = self.stream_offset_ms();
+        if self.commit.is_some() {
+            // 流式 diarize:最后一段也进队列,flush 拿到终局 turn 后依次
+            // 切出——排在最后的那个是 End。没剩音频也把流关掉
+            if self.segment.is_empty() {
+                self.session.close();
+            } else {
+                self.queue_segment();
+            }
+            let transcripts = self
+                .commit
+                .as_mut()
+                .map(|commit| commit.finish())
+                .unwrap_or_default();
+            let last = transcripts.len();
+            for (index, transcript) in transcripts.into_iter().enumerate() {
+                let final_as = if index + 1 == last {
+                    FinalAs::End
+                } else {
+                    FinalAs::Commit
+                };
+                emit_final(Some(transcript), out, final_as, 0);
+            }
+            return;
+        }
         if self.diarize.is_some() {
             let transcript = self.commit_segment_with_turns();
             emit_final(transcript, out, FinalAs::End, offset);
@@ -704,6 +984,8 @@ impl AsrSession for GgufStream {
             out,
             final_as: FinalAs::End,
             offset,
+            prefix: "",
+            live: &mut self.live,
         }); // → End
     }
 }
@@ -734,8 +1016,11 @@ type SegmentTranscriber =
 pub struct PseudoSession {
     /// 一段 → 转写结果;真实现捕获 `Arc<Engine>` 整段转写
     transcribe: SegmentTranscriber,
-    /// 说话人分离状态(`None` = 未配置,定稿不带 speaker)
+    /// 离线 diarize 的会话状态(`None` = 未配置,定稿不带 speaker)
     diarize: Option<DiarizeTrack>,
+    /// 流式 diarize 的会话侧状态(`None` = 未启用):轮换后旧段进它的
+    /// 队列,文本留在 Partial 里,diarize 追上后切出 Commit
+    commit: Option<StreamCommit>,
     convert: InputConverter,
     /// 当前段缓冲(16 kHz 单声道 f32,轮换清零)
     segment: Vec<f32>,
@@ -750,6 +1035,9 @@ pub struct PseudoSession {
     /// 自会话起点累计的音频毫秒(轮换不清零;Commit/End 时间戳平移到
     /// 会话时间轴用,契约:相对会话起点)
     session_ms: u32,
+    /// 自会话起点交给流式 diarize 的样本数(仅它开启时累计):diarize 的
+    /// 时间轴按样本折算,逐块取整的毫秒计数会随会话漂移(同 [`GgufStream`])
+    fed: usize,
     /// 最近一次转写文本新增句末标点时的 `stream_ms`;无则 `None`
     punct_ms: Option<u32>,
     /// 最近一次转写文本(partial 去重基准 + 标点近似的载体;可回改)
@@ -771,11 +1059,13 @@ impl PseudoSession {
     /// 真实现的"转写一段":引擎整段转写/带 turns 归并(dictation 级
     /// 优先级,引擎内部按序调度;含模型的 padding/trailing silence)。
     /// `split` 透传引擎(说话人切分策略)。
+    #[allow(clippy::too_many_arguments)]
     fn new(
         engine: Arc<Engine>,
         convert: InputConverter,
         silence: SilenceSource,
         diarize: Option<DiarizeTrack>,
+        commit: Option<StreamCommit>,
         rotate: RotatePolicy,
         partial: bool,
         partial_every_ms: u32,
@@ -786,6 +1076,7 @@ impl PseudoSession {
             convert,
             silence,
             diarize,
+            commit,
             rotate,
             partial,
             partial_every_ms,
@@ -793,11 +1084,13 @@ impl PseudoSession {
     }
 
     /// 单测注入口:假转写器驱动整个状态机。
+    #[allow(clippy::too_many_arguments)]
     fn with_transcriber(
         transcribe: SegmentTranscriber,
         convert: InputConverter,
         silence: SilenceSource,
         diarize: Option<DiarizeTrack>,
+        commit: Option<StreamCommit>,
         rotate: RotatePolicy,
         partial: bool,
         partial_every_ms: u32,
@@ -805,6 +1098,7 @@ impl PseudoSession {
         PseudoSession {
             transcribe,
             diarize,
+            commit,
             convert,
             segment: Vec::new(),
             silence,
@@ -812,6 +1106,7 @@ impl PseudoSession {
             stream_ms: 0,
             since_transcribe_ms: 0,
             session_ms: 0,
+            fed: 0,
             punct_ms: None,
             last_text: String::new(),
             punct_len: 0,
@@ -840,6 +1135,10 @@ impl PseudoSession {
         if let Some(track) = &mut self.diarize {
             track.push(&self.f32);
         }
+        if let Some(commit) = &mut self.commit {
+            commit.push(&self.f32);
+            self.fed += self.f32.len();
+        }
 
         if self.stream_ms > 0
             && self.rotate.should_rotate(&RotateCtx {
@@ -858,6 +1157,7 @@ impl PseudoSession {
             self.punct_ms = None;
             self.last_text.clear();
             self.punct_len = 0;
+            self.settle(out);
             return;
         }
 
@@ -866,6 +1166,7 @@ impl PseudoSession {
             || self.since_transcribe_ms < self.partial_every_ms
             || self.segment.is_empty()
         {
+            self.settle(out);
             return;
         }
         match (self.transcribe)(&self.segment, None) {
@@ -879,14 +1180,68 @@ impl PseudoSession {
                     self.punct_ms = Some(self.stream_ms);
                 }
                 self.since_transcribe_ms = 0;
-                if changed
-                    && !self.last_text.trim().is_empty()
-                    && !out.emit(AsrEvent::Partial(asr_text(transcript)))
-                {
-                    self.close();
+                if changed && !self.last_text.trim().is_empty() {
+                    let mut text = asr_text(transcript);
+                    let prefix = self.partial_prefix();
+                    if !prefix.is_empty() {
+                        text.content = join_partial(&prefix, &text.content);
+                    }
+                    if !out.emit(AsrEvent::Partial(text)) {
+                        self.close();
+                    }
                 }
             }
             None => self.warn_transcribe_failed(),
+        }
+        self.settle(out);
+    }
+
+    /// 未定稿旧段的文本:流式 diarize 的每个 Partial 以它开头,直到那些
+    /// 段切出成 Commit;没开流式 diarize 时恒为空。
+    fn partial_prefix(&self) -> String {
+        self.commit
+            .as_ref()
+            .map_or_else(String::new, |commit| commit.prefix())
+    }
+
+    /// 流式 diarize:diarize 已经追上的旧段此刻切出成 Commit(时间戳
+    /// 已在会话时间轴上),随后让板子只剩当前段的文本。
+    fn settle(&mut self, out: &mut dyn AsrEvents) {
+        let mut committed = false;
+        if let Some(commit) = self.commit.as_mut() {
+            while let Some(transcript) = commit.commit_ready() {
+                committed = true;
+                emit_final(Some(transcript), out, FinalAs::Commit, 0);
+            }
+        }
+        // 板子 = 仍在排队的旧段文本 + 当前段文本;当前段还没转写出文本
+        // 时只剩前缀,也要发:刚切出去的那段得从板子上下去
+        let shown = join_partial(&self.partial_prefix(), &self.last_text);
+        if committed
+            && self.partial
+            && !shown.is_empty()
+            && !out.emit(AsrEvent::Partial(AsrText::plain(shown)))
+        {
+            self.close();
+        }
+    }
+
+    /// 流式 diarize 的轮换第一步:段音频与它目前的文本交给
+    /// [`StreamCommit::rotate`];speaker 终局之前文本留在 Partial 的前缀里。
+    fn queue_segment(&mut self) {
+        let pcm = std::mem::take(&mut self.segment);
+        let shown = self.last_text.clone();
+        let speech_seen = self.speech_seen;
+        if let Some(commit) = self.commit.as_mut() {
+            let end = self.fed;
+            let start = end - pcm.len();
+            commit.rotate(
+                (start / 16) as i64,
+                (end / 16) as i64,
+                pcm,
+                shown,
+                speech_seen,
+            );
         }
     }
 
@@ -901,6 +1256,12 @@ impl PseudoSession {
     /// (契约:相对会话起点)。
     fn commit_segment(&mut self, out: &mut dyn AsrEvents) {
         if self.segment.is_empty() {
+            return;
+        }
+        if self.commit.is_some() {
+            // 流式 diarize:旧段进队列,Commit 等 diarize 追上后由
+            // `settle` 切出;它的文本此间留在 Partial 的前缀里
+            self.queue_segment();
             return;
         }
         let offset = self.segment_offset_ms();
@@ -967,6 +1328,32 @@ impl AsrSession for PseudoSession {
             if let Some(track) = &mut self.diarize {
                 track.push(&self.f32);
             }
+            if let Some(commit) = &mut self.commit {
+                commit.push(&self.f32);
+                self.fed += self.f32.len();
+            }
+        }
+        if self.commit.is_some() {
+            // 流式 diarize:最后一段也进队列,flush 拿到终局 turn 后依次
+            // 切出——排在最后的那个是 End
+            if !self.segment.is_empty() {
+                self.queue_segment();
+            }
+            let transcripts = self
+                .commit
+                .as_mut()
+                .map(|commit| commit.finish())
+                .unwrap_or_default();
+            let last = transcripts.len();
+            for (index, transcript) in transcripts.into_iter().enumerate() {
+                let final_as = if index + 1 == last {
+                    FinalAs::End
+                } else {
+                    FinalAs::Commit
+                };
+                emit_final(Some(transcript), out, final_as, 0);
+            }
+            return;
         }
         if self.segment.is_empty() {
             return;
@@ -1077,17 +1464,37 @@ struct Bridge<'a> {
     final_as: FinalAs,
     /// 本次流起点的会话偏移(毫秒);Partial 无时间戳,忽略
     offset: i64,
+    /// 未定稿旧段的文本,放在每个 Partial 之前(流式 diarize)
+    prefix: &'a str,
+    /// 当前流最近一次 Partial 的文本,不带前缀
+    live: &'a mut String,
 }
 
 impl gguf_asr::SessionEvents for Bridge<'_> {
     fn emit(&mut self, event: SessionEvent) -> bool {
         match event {
-            SessionEvent::Partial(text) => self.out.emit(AsrEvent::Partial(AsrText::plain(text))),
+            SessionEvent::Partial(text) => {
+                *self.live = text.clone();
+                self.out.emit(AsrEvent::Partial(AsrText::plain(join_partial(
+                    self.prefix,
+                    &text,
+                ))))
+            }
             SessionEvent::Final(transcript) => {
                 emit_final(Some(transcript), self.out, self.final_as, self.offset);
                 true
             }
         }
+    }
+}
+
+/// 板子上的一条 Partial:未定稿旧段的文本在前,当前流的文本在后。
+fn join_partial(prefix: &str, live: &str) -> String {
+    let (prefix, live) = (prefix.trim(), live.trim());
+    match (prefix.is_empty(), live.is_empty()) {
+        (true, _) => live.to_owned(),
+        (_, true) => prefix.to_owned(),
+        _ => format!("{prefix} {live}"),
     }
 }
 
@@ -1381,6 +1788,7 @@ mod tests {
                 transcribe,
                 InputConverter::new(AudioIn::MONO_16K).expect("16k mono 直通"),
                 SilenceSource::default(),
+                None,
                 None,
                 rotate,
                 true,
@@ -1725,6 +2133,7 @@ mod tests {
                 InputConverter::new(AudioIn::MONO_16K).expect("16k mono 直通"),
                 SilenceSource::default(),
                 Some(track),
+                None,
                 rotate,
                 false,
                 u32::MAX,

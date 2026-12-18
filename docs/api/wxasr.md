@@ -1,51 +1,82 @@
-# wxasr — `.xnet` 离线推理
+# wxasr — 对外门面
 
-微信输入法 `.xnet` 模型的 Rust 推理库。纯 CPU、同步 API,无外部依赖。
-错误是 thiserror 枚举(`Io / Model / Container / Audio`),公共 API 稳定。
+一个依赖拿到整个家族:根导出统一异步层([wxasr-async](wxasr-async.md)),其余
+crate 各占一个子模块,按 feature 开启。 crates.io 上的入口是它;每个子 crate
+也都单独发布。
+
+```toml
+wxasr = "0.1"                                        # gguf + provider
+wxasr = { version = "0.1", features = ["tiny"] }     # 再加 .xnet 后端
+wxasr = { version = "0.1", default-features = false } # 不编任何原生代码
+```
+
+## 布局
+
+| 路径 | feature(默认) | 来自 | 内容 |
+| --- | --- | --- | --- |
+| `wxasr::*`(根) | — | `wxasr-async` | `AsrEvent` / `AsrText` / `AudioIn` / `Config` / `AsrHandle` / `AsrBackend` / `AsrSession` / `AsrEvents` / `start_with` / `policy` / `preprocess` |
+| `wxasr::backend_gguf` | `gguf`(开) | `wxasr-async` | `GgufBackend` 及其 builder 选项(`PseudoOptions` / `DiarizeOptions`) |
+| `wxasr::gguf` | `gguf`(开) | `gguf-asr` | `Engine` / `ModelSpec` / `Device` / `Transcript` / `SileroVad` / `SpeakerSplit` / `StreamingDiarizer` / `gguf_meta` … |
+| `wxasr::provider` | `provider`(开) | `wxasr-provider` | `AudioSource` / `Microphone` / `DesktopAudio` / `Capture` / `Resampler` |
+| `wxasr::backend_wxasr`、`wxasr::start` | `tiny`(关) | `wxasr-async` | `.xnet` 后端;`start` 是它的捷径 |
+| `wxasr::tiny` | `tiny`(关) | `wxasr-tiny` | `Model` / `Stream` / `Fbank` / `xnet` |
+
+`async` 是关键字,所以统一异步层直接作为根导出,不设 `wxasr::r#async`。各子模块
+保持原名原样(`pub use` 整个 crate),因此 `gguf` 与 `provider` 里同名的
+`Resampler` 不会在根上相撞。`tiny` 关闭时 `.xnet` 那部分不出现在门面的公开
+路径里(`wxasr-async` 本身仍依赖 `wxasr-tiny`,只是不再转出)。
+
+## 用法
 
 ```rust
 use std::sync::Arc;
-let model = wxasr::Model::load("path/to/model_dir")?; // 目录内需有 .xnet 文件;返回 Arc<Model>
+use wxasr::backend_gguf::{GgufBackend, PseudoOptions};
+use wxasr::gguf::{Device, Engine, ModelSpec};
+use wxasr::{AsrEvent, AudioIn, Config, start_with};
+
+let spec = ModelSpec::new("Qwen3-ASR-0.6B-Q8_0.gguf");
+let engine = Arc::new(Engine::load(&spec, Device::Auto)?);
+let backend = GgufBackend::new(engine).with_pseudo_streaming(PseudoOptions::default());
+let (asr, mut events) = start_with(Box::new(backend), Config::default(), AudioIn::MONO_16K);
 ```
 
-## Model(`src/model.rs`)
+事件模型、后端细节与各模块 API 见其余各篇;门面自身没有新类型,只是转出。
+它的 crate 文档(`docs.rs/wxasr`)里的示例都参与 doctest。
+
+## 自己写后端
+
+实现 `wxasr::{AsrBackend, AsrSession}`,交给 `start_with`——不需要任何 feature:
 
 ```rust
-pub struct Model { .. }
+use wxasr::{AsrBackend, AsrEvent, AsrEvents, AsrSession, AudioIn, Config, start_with};
 
-impl Model {
-    /// 从目录加载(mmap 权重;目录中找第一个 .xnet 文件)。多线程共享:直接 clone Arc。
-    pub fn load(dir: impl AsRef<Path>) -> Result<Arc<Model>>;
+struct MyBackend;
 
-    /// 整个 wav 文件一次性转写(16 kHz 单声道最佳;内部做 fbank)。
-    pub fn transcribe_wav(&self, path: impl AsRef<Path>) -> Result<String>;
+impl AsrBackend for MyBackend {
+    fn open(&self, _cfg: &Config, audio: AudioIn) -> eyre::Result<Box<dyn AsrSession>> {
+        // audio 是调用方声明的格式;在这里建会话。失败 = 空会话(通道直接关闭)
+        unimplemented!()
+    }
+}
 
-    /// 从当前模型开一条同步流式识别(见下)。Arc 方法。
-    pub fn stream(self: &Arc<Self>) -> Stream;
+impl AsrSession for MyBackend {
+    fn push(&mut self, pcm: &[i16], out: &mut dyn AsrEvents) {
+        // 喂一块 PCM;发 AsrEvent::Partial。out.emit 返回 false = 消费端已关闭,尽快收尾
+        unimplemented!()
+    }
+    fn finish(&mut self, out: &mut dyn AsrEvents) {
+        // 定稿最后一段:AsrEvent::End(空文本不发)
+        unimplemented!()
+    }
 }
 ```
 
-## Stream — 同步流式识别(`src/stream.rs`)
+## 发布
 
-wxasr 后端轮换与 partial 的底层实现;一般应用不直接用它,走
-`wxasr-async` 的 `start`。直接使用时注意:**按实时节奏喂音频才会产生
-partial**(快于实时的灌入不产生中间结果)。
+五个 crate 都发到 crates.io,依赖顺序:`wxasr-tiny` → `wxasr-provider` →
+`gguf-asr` → `wxasr-async` → `wxasr`(门面的路径依赖在发布时被改写成 registry
+依赖,前四个必须先在)。`gguf-asr` 依赖的是 crates.io 上游的 `transcribe-cpp`,
+仓库自己的 `[patch.crates-io]` 不随包发布。
 
-```rust
-let mut stream = model.stream();
-stream.push(&pcm_i16);          // 任意块大小,16 kHz 单声道 i16
-let text: String = stream.partial();   // 投机中间结果(可回改)
-let fresh = stream.fresh();            // 自上次 partial 以来的样本数(节流用)
-
-let final_text = stream.finish();      // 消耗 self,定稿整段
-
-// 轮换:定稿当前段并立刻继续新段(不结束会话)
-let (committed, mut next) = stream.rotate();
-let (committed2, next2) = stream.rotate_at_punct(); // 在最近的句末标点处切
-let punct_at: Option<u32> = stream.punct_ms();      // committed 新增句末标点的时刻
-```
-
-## 其它导出
-
-- `wxasr::Error` / `wxasr::Result`:thiserror 错误枚举。
-- `wxasr::Fbank` / `wxasr::DIM`:fbank 特征(内部用;测试/对拍才碰)。
+`cargo publish` 只验证 lib 能编过,不编示例和测试。完整的流程、各包 `include`
+的取舍与验证办法见仓库根目录 `AGENTS.md` 的「发布到 crates.io」。

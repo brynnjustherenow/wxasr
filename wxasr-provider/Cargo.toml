@@ -4,15 +4,23 @@ version = "0.1.0"
 edition = "2024"
 description = "wxasr 的跨平台音频采集提供者：麦克风与桌面回环，统一产出 16kHz 单声道 i16 PCM"
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/brynnjustherenow/wxasr"
+keywords = ["asr", "speech-recognition", "audio", "capture", "cpal"]
+categories = ["multimedia::audio", "os"]
+# 打包清单:本地的测试音频(gitignore)永不进包。示例只带 probe(只依赖 cpal):
+# desktop_txt / live_desktop 依赖 wxasr-async,而 wxasr-async 的 dev-dependency
+# 又反过来依赖本 crate——两边都带版本号就没法按顺序发布。所以这两个示例只在
+# 仓库里,不随包发布(发布出去的包里不留编不过的示例)
+include = ["src/**", "examples/probe.rs", "Cargo.toml", "README.md", "LICENSE*"]
 
 [dependencies]
 cpal = "0.18.2"
 thiserror = "2"
 
 [dev-dependencies]
-wxasr = { path = "../wxasr" }
+wxasr-tiny = { path = "../wxasr-tiny" }
 wxasr-async = { path = "../wxasr-async" }
 hound = "3"
 crossterm = "0.29"
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time", "signal"] }
-

@@ -4,7 +4,7 @@
 //! `cargo run --release --example bench_stream -- <模型目录> a.wav [b.wav ...]`
 
 use std::time::Instant;
-use wxasr::Model;
+use wxasr_tiny::Model;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

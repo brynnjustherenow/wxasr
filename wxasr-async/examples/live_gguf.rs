@@ -146,7 +146,7 @@ async fn main() {
     // 硬切本身仍兜底(连续说话无停顿),只是从"每 20s 必切"退到"每 30s 必切"。
     // 不用默认的 Punct:gguf 后端只有文本没有位置,标点切点=判定时刻
     // (滞后 ≤~1s),会把下一句开头带进上一段;静音切点无滞后、下一段
-    // 干净从语音起(wxasr 后端的 Punct 按位置切,无此缺陷,全局默认不动)
+    // 干净从语音起(`backend_wxasr` 的 Punct 按位置切,无此缺陷,全局默认不动)
     let rotate = RotatePolicy::Custom(Arc::new(|ctx: &RotateCtx| {
         ctx.stream_ms >= 30_000 || (ctx.stream_ms >= 10_000 && ctx.silence_ms >= 300)
     }));

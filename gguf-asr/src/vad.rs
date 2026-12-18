@@ -206,10 +206,10 @@ mod tests {
             vad.silence_ms()
         );
 
-        // Real speech clears it: the TTS fixture shared with wxasr's tests.
+        // Real speech clears it: the TTS fixture shared with wxasr-tiny's tests.
         let wav = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../wxasr/tests/data/tts_short_1.wav"
+            "/../wxasr-tiny/tests/data/tts_short_1.wav"
         );
         let mut reader = hound::WavReader::open(wav).expect("the shared TTS fixture");
         let speech: Vec<f32> = reader

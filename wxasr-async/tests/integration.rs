@@ -1,12 +1,12 @@
 //! 集成测试：需要真实模型目录（环境变量 `WXASR_MODEL`，默认
-//! `./model`）与 `../wxasr/tests/data` 下的 TTS 音频。
+//! `./model`）与 `../wxasr-tiny/tests/data` 下的 TTS 音频。
 //! 缺失时对应测试跳过。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use wxasr::Model;
 use wxasr_async::{AsrEvent, Config, policy::RotatePolicy, start};
+use wxasr_tiny::Model;
 
 fn load_model() -> Option<Arc<Model>> {
     let dir = std::env::var("WXASR_MODEL")
@@ -22,7 +22,7 @@ fn load_model() -> Option<Arc<Model>> {
 }
 
 fn data_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../wxasr/tests/data")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../wxasr-tiny/tests/data")
 }
 
 fn read_wav(name: &str) -> Vec<i16> {
