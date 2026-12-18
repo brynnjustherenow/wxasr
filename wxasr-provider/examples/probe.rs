@@ -18,9 +18,12 @@ fn main() {
     let host = cpal::default_host();
     println!("音频 host: {}", host.id().name());
     let dev = host.default_output_device().expect("没有输出设备");
-    let name = dev.name().unwrap_or_default();
+    let name = dev
+        .description()
+        .map(|desc| desc.name().to_owned())
+        .unwrap_or_default();
     let cfg = dev.default_output_config().expect("读取输出配置失败");
-    let rate = cfg.sample_rate().0;
+    let rate = cfg.sample_rate();
     let ch = cfg.channels();
     println!(
         "输出设备: {name}  {rate}Hz {ch}ch {:?}",
@@ -31,7 +34,7 @@ fn main() {
     let mut phase = 0.0f32;
     let tone = dev
         .build_output_stream(
-            &cfg.clone().into(),
+            cfg.into(),
             move |d: &mut [f32], _| {
                 for frame in d.chunks_mut(ch as usize) {
                     phase += 2.0 * std::f32::consts::PI * 440.0 / rate as f32;
@@ -53,7 +56,7 @@ fn main() {
     let peak = std::sync::Arc::new(AtomicI32::new(0));
     let (t2, p2) = (total.clone(), peak.clone());
     let loopback = dev.build_input_stream(
-        &cfg.clone().into(),
+        cfg.into(),
         move |d: &[f32], _| {
             t2.fetch_add(d.len() as u64, Ordering::Relaxed);
             let m = d

@@ -205,9 +205,8 @@ impl DesktopAudio {
             None => inputs
                 .iter()
                 .find(|d| {
-                    d.name()
-                        .map(|n| n.to_lowercase().contains("monitor"))
-                        .unwrap_or(false)
+                    d.description()
+                        .is_ok_and(|desc| desc.name().to_lowercase().contains("monitor"))
                 })
                 .cloned()
                 .or_else(|| host.default_input_device())

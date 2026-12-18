@@ -32,7 +32,7 @@ fn spawn_player(wavs: &[String]) -> Option<Player> {
         eprintln!("[提示] 输出设备非 f32 格式，跳过播放");
         return None;
     }
-    let (rate, ch) = (cfg.sample_rate().0, cfg.channels() as usize);
+    let (rate, ch) = (cfg.sample_rate(), cfg.channels() as usize);
     let mut mono: Vec<f32> = Vec::new();
     for w in wavs {
         match hound::WavReader::open(w) {
@@ -55,7 +55,7 @@ fn spawn_player(wavs: &[String]) -> Option<Player> {
     let c = cursor.clone();
     let stream = dev
         .build_output_stream(
-            &cfg.into(),
+            cfg.into(),
             move |d: &mut [f32], _| {
                 let mut pos = c.load(Ordering::Relaxed);
                 for frame in d.chunks_mut(ch) {
