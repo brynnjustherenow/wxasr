@@ -53,7 +53,7 @@ vendor/           transcribe.cpp 分支(submodule,分支 wxasr/main)
 - **shader 子集** —— `-DGGML_VULKAN_SHADER_TYPES` / `-DGGML_VULKAN_MUL_MAT_ID`
   只编实际用到的量化类型(嵌入 SPIR-V 约 44 MB → 9 MB)。
 
-分支 = 上游 release tag(当前 v0.5.2)+ 两个下游补丁,按上游自己 vendor ggml 的
+分支 = 上游 release tag(当前 v0.6.0)+ 两个下游补丁,按上游自己 vendor ggml 的
 方式存放:`patches/ggml/0007-vulkan-shader-subset.patch` 与
 `patches/ggml/0008-vulkan-bda-device-proc-addr.patch`(清单在 `ggml/UPSTREAM`;
 `ggml/` 是生成树,不手改)。

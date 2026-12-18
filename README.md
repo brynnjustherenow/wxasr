@@ -60,7 +60,7 @@ vendor/           transcribe.cpp fork (submodule, branch wxasr/main)
 - **Shader subset** — `-DGGML_VULKAN_SHADER_TYPES` / `-DGGML_VULKAN_MUL_MAT_ID`
   build only the quantization types you ship (embedded SPIR-V ~44 MB → ~9 MB).
 
-The branch is an upstream release tag (currently v0.5.2) plus two downstream
+The branch is an upstream release tag (currently v0.6.0) plus two downstream
 patches, kept the way upstream itself vendors ggml:
 `patches/ggml/0007-vulkan-shader-subset.patch` and
 `patches/ggml/0008-vulkan-bda-device-proc-addr.patch` (listed in

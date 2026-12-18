@@ -1335,7 +1335,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "transcribe-cpp"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "log",
  "thiserror 2.0.21",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "transcribe-cpp-sys"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "cmake",
  "serde_json",
@@ -1353,7 +1353,7 @@ dependencies = [
 
 [[package]]
 name = "transcribe-cpp-types"
-version = "0.5.2"
+version = "0.6.0"
 
 [[package]]
 name = "transpose"

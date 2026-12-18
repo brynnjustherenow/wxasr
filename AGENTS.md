@@ -10,7 +10,7 @@
 - `gguf-asr/`:灵感来源于 Hex(`G:\codes\rust\hex`,只读参考)、在其架构上
   重新实现并大幅扩展的 GGUF 推理栈(原名 hex-asr,2026-11-19 更名;许可
   注意事项见红线):engine(专用线程调度、有序命令、deadline、流失败整段回退)→ local_transcriber →
-  gguf_session → transcribe-cpp(crates.io `=0.5.2` + `vulkan` feature,**无** Anomaly fork
+  gguf_session → transcribe-cpp(crates.io `=0.6.0` + `vulkan` feature,**无** Anomaly fork
   patch;fork 独有 API 一律剥除)。`session.rs` 是它对统一层契约的适配;
   `vad.rs` 是流式 Silero VAD 包装(`SileroVad`,供后端做静音 endpointing);
   `gguf_meta.rs` 只读 GGUF 头 KV(`GgufMeta`/`gguf_meta`,不加载权重,加载前

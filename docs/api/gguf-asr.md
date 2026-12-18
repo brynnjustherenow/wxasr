@@ -1,7 +1,7 @@
 # gguf-asr — GGUF 推理栈
 
 灵感来源于 Hex、在其架构上重新实现并大幅扩展的 GGUF/Vulkan 推理栈
-(transcribe-cpp crates.io `=0.5.2` + `vulkan` feature,无 fork patch)。
+(transcribe-cpp crates.io `=0.6.0` + `vulkan` feature,无 fork patch)。
 调用链:engine(专用线程调度)→ local_transcriber → gguf_session →
 transcribe-cpp。错误用 eyre。
 
