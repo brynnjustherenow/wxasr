@@ -211,9 +211,7 @@ $env:INCLUDE = "C:\VulkanSDK\1.4.363.0\Include;$env:INCLUDE"
   再发下一个。
 - `--config 'paths=["G:/codes/rust/project-a/wxasr-tiny"]'` 让验证编译改用本地兄弟包
   (只对非可选依赖生效,绕不开上一条的等待;路径必须是 `G:/…` 形式,`/g/…` 会被
-  解析成 `G:\g\…`)。不能用它绕开镜像:`--config` 里另定义一个指向官方索引的
-  source 会报 already defined by `crates-io`,`replace-with` 指向不存在的名字直接
-  报错,`[patch]` 在发布时被忽略。
+  解析成 `G:\g\…`)。它和 `--config`、`[patch]` 都改不了镜像替换,别想法子绕开镜像。
 - 网络抖动造成的失败可以重试:同一版本 crates.io 只收一次,重复上传会被拒绝,不会
   发两遍。`cargo publish` 非零退出后先查 `https://crates.io/api/v1/crates/<name>`
   再决定是否重试(上传成功但响应丢失的情况会被它识别出来)。
@@ -226,15 +224,10 @@ $env:INCLUDE = "C:\VulkanSDK\1.4.363.0\Include;$env:INCLUDE"
   'source.e2e.registry="sparse+https://mirrors.sjtug.sjtu.edu.cn/crates.io-index/"'`;
   它还忽略 `CARGO_TARGET_DIR`,临时项目的产物在
   `F:\RUST\.cargo\targets\<项目名>-<hash>\`。
-- docs.rs:`wxasr-tiny` / `wxasr-provider` / `wxasr-async` 构建成功;`gguf-asr` 与
-  门面 `wxasr` 构建失败——非 Apple 平台上它们带 `vulkan`,docs.rs 没有 Vulkan SDK
-  (上游 `transcribe-cpp-sys` 在 docs.rs 是按默认 feature 编的,不含 vulkan)。只影响
-  文档页面,不影响用户编译。**用户拍板(2026-12-19)不修**:宁可没有 docs.rs,也不为
-  它把 Vulkan 做成 feature 或改动按平台选后端的依赖表。别再试:feature 不分平台,
-  默认开启的 `vulkan` feature 会让 Apple 变成 metal + vulkan;同一个包起别名再依赖
-  一次会被 cargo 拒(multiple times with different names,按整份清单检查,不分平台);
-  依赖表的 cfg 里写 `feature = "..."` 不报错但永不成立。`backend_gguf` 的 rustdoc
-  要本地 `cargo doc -p wxasr-async --features gguf` 才有。
+- docs.rs:`gguf-asr` 与门面 `wxasr` 构建失败(非 Apple 平台带 `vulkan`,docs.rs 没有
+  Vulkan SDK),其余三个成功;只影响文档页面,不影响用户编译。用户拍板(2026-12-19)
+  不修,不为 docs.rs 去动 Vulkan 的依赖方式。`backend_gguf` 的 rustdoc 要本地
+  `cargo doc -p wxasr-async --features gguf` 才有。
 - `cargo publish` 自带的验证只编 lib,**不编示例和测试**;dev-dependency 里只写
   `path`(没有 `version`)的依赖在发布的清单里被整个丢掉。两个后果:
   `wxasr-async` 的 dev-dependency `wxasr-provider` 带 `version`(示例 `live_gguf`
