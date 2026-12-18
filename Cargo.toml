@@ -14,3 +14,12 @@ exclude = ["vendor"]
 [patch.crates-io]
 transcribe-cpp-sys = { path = "vendor/transcribe.cpp" }
 transcribe-cpp = { path = "vendor/transcribe.cpp/bindings/rust/transcribe-cpp" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+# 数值计算密集：让 `cargo test`（debug）也可用
+[profile.dev]
+opt-level = 2

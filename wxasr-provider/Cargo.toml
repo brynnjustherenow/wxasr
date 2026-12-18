@@ -1,7 +1,7 @@
 [package]
 name = "wxasr-provider"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "wxasr 的跨平台音频采集提供者：麦克风与桌面回环，统一产出 16kHz 单声道 i16 PCM"
 license = "MIT"
 
@@ -16,6 +16,3 @@ hound = "3"
 crossterm = "0.29"
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time", "signal"] }
 
-[profile.release]
-lto = "thin"
-codegen-units = 1

@@ -161,11 +161,10 @@ impl AsrSession for WxasrStream {
     fn finish(&mut self, out: &mut dyn AsrEvents) {
         // 重采样残留先送进流,再定稿(不再参与轮换判定)
         let tail = self.convert.flush();
-        if !tail.is_empty() {
-            if let Some(stream) = self.stream.as_mut() {
-                stream.push(&tail);
-            }
-        }
+       if !tail.is_empty()
+           && let Some(stream) = self.stream.as_mut(){
+               stream.push(&tail);
+           }
         let Some(stream) = self.stream.take() else {
             return;
         };

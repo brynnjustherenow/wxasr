@@ -1,7 +1,7 @@
 [package]
 name = "wxasr"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "微信输入法离线 ASR（.xnet 模型）纯 Rust 推理库"
 license = "MIT"
 
@@ -14,10 +14,3 @@ hound = "3"
 [dev-dependencies]
 memmap2 = "0.9"
 
-[profile.release]
-lto = "thin"
-codegen-units = 1
-
-# 数值计算密集：让 `cargo test`（debug）也可用
-[profile.dev]
-opt-level = 2

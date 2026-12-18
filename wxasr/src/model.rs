@@ -97,7 +97,7 @@ impl Weights<'_> {
             )));
         }
         Ok(self.data[r.off..r.off + r.len]
-            .chunks_exact(4)
+             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect())
     }

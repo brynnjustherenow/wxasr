@@ -7,12 +7,12 @@ use cpal::{Device, SampleFormat, Stream, StreamConfig};
 
 fn names(devices: impl Iterator<Item = Device>) -> Result<Vec<String>> {
     devices
-        .map(|d| d.name().map_err(|e| Error::Device(e.to_string())))
+        .map(|d| d.description().map(|desc|desc.name().to_owned()).map_err(|e| Error::Device(e.to_string())))
         .collect()
 }
 
 fn find_named(mut devices: impl Iterator<Item = Device>, name: &str) -> Option<Device> {
-    devices.find(|d| d.name().is_ok_and(|n| n == name))
+    devices.find(|d| d.description().is_ok_and(|n| n.name() == name))
 }
 
 /// 设备原生格式 → 16kHz 单声道 i16 的转换状态（音频回调内逐块使用）
@@ -61,8 +61,9 @@ fn spawn_input(
     fmt: SampleFormat,
     sink: PcmSink,
 ) -> Result<Stream> {
-    let (rate, ch) = (cfg.sample_rate.0, cfg.channels);
-    let err = |e: cpal::StreamError| eprintln!("[wxasr-provider] 音频流错误: {e}");
+    let (rate, ch) = (cfg.sample_rate, cfg.channels);
+    let err = |e: cpal::Error| eprintln!("[wxasr-provider] 音频流错误: {e}");
+    let cfg = *cfg;
     let stream = match fmt {
         SampleFormat::F32 => {
             let mut c = To16k::new(rate, ch, sink);

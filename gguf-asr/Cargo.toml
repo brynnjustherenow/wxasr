@@ -7,9 +7,9 @@ license = "MIT"
 
 [dependencies]
 eyre = "0.6.14"
-rubato = "5.0.1"
+rubato = "5.1.1"
 serde = { version = "1", features = ["derive"] }
-tracing = "0.1"
+tracing = "0.1.45"
 # 实际源码由根 Cargo.toml 的 [patch.crates-io] 指向 fork
 # (vendor/transcribe.cpp submodule, 分支 wxasr/main)。=0.5.2 仍保留:
 # 绑定在加载时校验原生库版本(pre-1.0 base-version lock),两半必须一致。
@@ -26,7 +26,7 @@ transcribe-cpp = { version = "=0.5.2", default-features = false, features = ["me
 transcribe-cpp = { version = "=0.5.2", default-features = false, features = ["vulkan"] }
 
 [dev-dependencies]
-hound = "3"
+hound = "3.5.1"
 # native_probe 诊断用:把 transcribe_cpp::init_logging 接进来的
 # native/ggml 日志放到 stderr(默认无人订阅,原生诊断被吞)
-env_logger = "0.11"
+env_logger = "0.11.13"
