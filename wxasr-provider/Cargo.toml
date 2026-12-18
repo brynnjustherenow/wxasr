@@ -6,7 +6,7 @@ description = "wxasr 的跨平台音频采集提供者：麦克风与桌面回�
 license = "MIT"
 
 [dependencies]
-cpal = "0.15"
+cpal = "0.18.2"
 thiserror = "2"
 
 [dev-dependencies]
@@ -14,7 +14,7 @@ wxasr = { path = "../wxasr" }
 wxasr-async = { path = "../wxasr-async" }
 hound = "3"
 crossterm = "0.29"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "signal"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time", "signal"] }
 
 [profile.release]
 lto = "thin"
